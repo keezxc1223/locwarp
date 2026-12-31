@@ -30,8 +30,13 @@ class RestoreHandler:
             await engine.stop()
 
         # Clear the simulated location on the device
+        engine._position_held = False
         try:
-            await engine.location_service.clear()
+            async with engine._position_lock:
+                # Again under the lock: a push that was still in flight marks
+                # the position as held when it completes.
+                engine._position_held = False
+                await engine.location_service.clear()
             logger.info("Device location simulation cleared (restored real GPS)")
         except Exception:
             logger.exception("Failed to clear device location")

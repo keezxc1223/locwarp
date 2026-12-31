@@ -28,7 +28,11 @@ class GoldDittoHandler:
         # stays put.
         if self.engine.state not in (SimulationState.IDLE, SimulationState.DISCONNECTED):
             await self.engine.stop()
-        await self.engine.location_service.set(lat, lng)
+        async with self.engine._position_lock:
+            await self.engine.location_service.set(lat, lng)
+            # The old position no longer applies; keep the WiFi keepalive from
+            # sending it between here and the restore below.
+            self.engine._position_held = False
         await self.engine._emit("goldditto_cycle", {
             "phase": "teleported",
             "lat": lat,

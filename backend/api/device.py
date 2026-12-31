@@ -874,7 +874,17 @@ async def _attempt_tunnel_restart(
         # Rebuild the sim engine bound to the new location service. The
         # old engine pointed at the dead RSD and would throw
         # ConnectionTerminatedError on the next teleport / position push.
-        app_state.simulation_engines.pop(dev_info.udid, None)
+        old_eng = app_state.simulation_engines.pop(dev_info.udid, None)
+        if (
+            snapshot is not None
+            and snapshot.get("current_pos")
+            and old_eng is not None
+            and old_eng.held_position is None
+        ):
+            _tunnel_logger.info(
+                "%s was restored to real GPS during the restart; not resuming", dev_info.udid,
+            )
+            snapshot = None
         if app_state._primary_udid == dev_info.udid:
             # Keep this udid as primary; create_engine_for_device only
             # promotes when _primary_udid is None.
@@ -892,9 +902,17 @@ async def _attempt_tunnel_restart(
 
         # Resume any in-flight simulation (navigate / loop / multi-stop /
         # random_walk) so the iPhone keeps moving instead of stopping at
-        # the blip point. Snapshot only exists when this device was the
-        # one driving the sim — followers don't capture one.
-        if snapshot is not None:
+        # the blip point, or just re-send the position it was held at. A
+        # follower also captures its held position, but the primary may have
+        # moved on since, so it syncs to the primary instead.
+        primary_udid = app_state._primary_udid
+        primary_eng = app_state.simulation_engines.get(primary_udid) if primary_udid else None
+        sync_to_primary = (
+            primary_udid != dev_info.udid
+            and primary_eng is not None
+            and primary_eng.held_position is not None
+        )
+        if snapshot is not None and (snapshot.get("kind") or not sync_to_primary):
             new_eng = app_state.simulation_engines.get(dev_info.udid)
             if new_eng is not None:
                 _tunnel_logger.info(
@@ -1003,7 +1021,7 @@ async def _per_tunnel_watchdog(udid: str, runner: TunnelRunner) -> None:
             old_eng = app_state.simulation_engines.get(udid)
             if old_eng is not None:
                 try:
-                    snapshot = old_eng.capture_resumable_snapshot()
+                    snapshot = old_eng.capture_reconnect_snapshot()
                     if snapshot:
                         _tunnel_logger.info(
                             "Captured resumable snapshot for %s before tunnel restart (kind=%s)",

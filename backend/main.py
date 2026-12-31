@@ -257,7 +257,7 @@ async def _auto_sync_new_device_to_primary(new_udid: str) -> None:
 
     Behaviour:
       * No primary yet, or primary is the same as *new_udid* → noop
-      * Primary has a ``current_position`` → teleport new device there
+      * Primary has a ``held_position`` → teleport new device there
       * Primary is running navigate / loop / multi_stop / random_walk →
         replay the same action (with the same args) on the new engine so
         both devices share the target / waypoints / seed
@@ -273,9 +273,10 @@ async def _auto_sync_new_device_to_primary(new_udid: str) -> None:
     if primary_eng is None or new_eng is None:
         return
 
-    pos = primary_eng.current_position
+    pos = primary_eng.held_position
     if pos is None:
-        # Primary hasn't been given a position yet — nothing to sync.
+        # Primary hasn't been given a position yet, or was restored to its
+        # real GPS — nothing to sync.
         logger.info("Auto-sync: primary %s has no position, skipping %s", primary_udid, new_udid)
         return
 
@@ -668,11 +669,8 @@ async def _wifi_tunnel_keepalive():
                 eng = app_state.simulation_engines.get(udid)
                 if eng is None or eng.state not in IDLE_STATES:
                     continue
-                pos = eng.current_position
-                if pos is None:
-                    continue
                 try:
-                    await eng.location_service.set(pos.lat, pos.lng)
+                    await eng.repush_position()
                 except Exception:
                     logger.debug(
                         "WiFi keepalive re-push failed for %s", udid, exc_info=True,

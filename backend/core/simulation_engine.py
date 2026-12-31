@@ -104,6 +104,14 @@ class SimulationEngine:
         self.location_service = location_service
         self.state: SimulationState = SimulationState.IDLE
         self.current_position: Coordinate | None = None
+        # True while the device is meant to stay at current_position. Restore
+        # turns it off but keeps current_position (so the user can start again
+        # without teleporting), so anything that re-sends a location on its
+        # own must go by held_position, not current_position.
+        self._position_held: bool = False
+        # Serialises location writes, so a slow re-push cannot land after a
+        # newer position or after a restore.
+        self._position_lock = asyncio.Lock()
         self.event_callback = event_callback
 
         # Task management
@@ -172,6 +180,9 @@ class SimulationEngine:
         # "from beginning" preamble and continues from segment_index /
         # lap_count / random_walk_count captured by the dying engine.
         self._resume_snapshot: dict | None = None
+        # Set while resuming a sim that was paused: _emit pauses it as soon as
+        # the handler announces its moving state, before the first step.
+        self._start_paused: bool = False
         # Seed for the next handler's random picks (speed from a range,
         # pause length at a stop). The API sets it from the request; every
         # device in a group gets the same value so their picks match.
@@ -605,6 +616,7 @@ class SimulationEngine:
         Sets the stop event so the movement loop exits, then waits for
         the active task to finish.
         """
+        self._start_paused = False
         self._stop_event.set()
         self._pause_event.set()  # unblock if paused
 
@@ -635,10 +647,11 @@ class SimulationEngine:
         primary device disconnects and a follower needs to be promoted
         to leader without restarting the simulation from scratch.
 
-        Returns None when there's nothing meaningful to resume (idle,
-        joystick, paused, etc).
+        A paused sim is captured too and comes back paused. Returns None
+        when there's nothing meaningful to resume (idle, joystick, etc).
         """
-        if self.state not in (
+        paused = self.state == SimulationState.PAUSED
+        if (self._paused_from if paused else self.state) not in (
             SimulationState.NAVIGATING,
             SimulationState.LOOPING,
             SimulationState.MULTI_STOP,
@@ -669,10 +682,26 @@ class SimulationEngine:
             "distance_traveled": float(self.distance_traveled),
             "speed_was_applied": bool(self._speed_was_applied),
             "random_walk_count": int(self._random_walk_count),
+            "paused": paused,
         }
         if self._active_speed_profile:
             snap["active_speed_profile"] = dict(self._active_speed_profile)
         return snap
+
+    def capture_reconnect_snapshot(self) -> dict | None:
+        """Snapshot for rebuilding this same device's engine after its
+        connection was replaced. With no sim to resume (idle after a
+        teleport, joystick) it still carries the position the device was
+        held at: iOS drops the simulated location with the connection, so
+        without a re-send the device stays on its real GPS (issue #54).
+        """
+        snap = self.capture_resumable_snapshot()
+        if snap is not None:
+            return snap
+        pos = self.held_position
+        if pos is None:
+            return None
+        return {"kind": None, "current_pos": (pos.lat, pos.lng)}
 
     async def resume_from_snapshot(self, snap: dict) -> None:
         """Pick up a sim where another engine left off. Teleports to
@@ -683,11 +712,19 @@ class SimulationEngine:
         """
         pos = snap.get("current_pos")
         if pos:
+            # Record it before the push: if the connection drops again right
+            # here, the next reconnect (or the keepalive) still knows it.
+            self.current_position = Coordinate(lat=pos[0], lng=pos[1])
+            self._position_held = True
             try:
                 await self.teleport(pos[0], pos[1])
             except Exception:
                 logger.exception("resume_from_snapshot: initial teleport failed")
                 return
+
+        kind = snap.get("kind")
+        if not kind:
+            return
 
         # Inherit applied-speed flag so the resumed handler honors any
         # mid-flight speed change instead of reverting to the original
@@ -698,20 +735,20 @@ class SimulationEngine:
 
         self._resume_snapshot = snap
 
-        kind = snap.get("kind")
         args = snap.get("args") or {}
-        if not kind:
-            return
         method = getattr(self, kind, None)
         if method is None:
             logger.warning("resume_from_snapshot: no method '%s' on engine", kind)
             return
+        self._start_paused = bool(snap.get("paused", False))
         try:
             await method(**args)
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception("resume_from_snapshot: %s raised", kind)
+        finally:
+            self._start_paused = False
 
     def get_status(self) -> SimulationStatus:
         """Build a snapshot of the current simulation status."""
@@ -757,11 +794,39 @@ class SimulationEngine:
                 await self.event_callback(event_type, data)
             except Exception:
                 logger.exception("Event callback error for '%s'", event_type)
+        if (
+            self._start_paused
+            and event_type == "state_change"
+            and self.state in (
+                SimulationState.NAVIGATING,
+                SimulationState.LOOPING,
+                SimulationState.MULTI_STOP,
+                SimulationState.RANDOM_WALK,
+                SimulationState.FLOWER,
+            )
+        ):
+            self._start_paused = False
+            await self.pause()
 
     async def _set_position(self, lat: float, lng: float) -> None:
         """Push a coordinate to the device and update internal state."""
-        await self.location_service.set(lat, lng)
-        self.current_position = Coordinate(lat=lat, lng=lng)
+        async with self._position_lock:
+            await self.location_service.set(lat, lng)
+            self.current_position = Coordinate(lat=lat, lng=lng)
+            self._position_held = True
+
+    @property
+    def held_position(self) -> Coordinate | None:
+        """The position the device should currently be held at, or None when
+        nothing was set yet or the real GPS has been restored."""
+        return self.current_position if self._position_held else None
+
+    async def repush_position(self) -> None:
+        """Send the held position again; does nothing when none is held."""
+        async with self._position_lock:
+            pos = self.held_position
+            if pos is not None:
+                await self.location_service.set(pos.lat, pos.lng)
 
     def apply_speed(
         self,

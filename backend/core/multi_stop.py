@@ -363,14 +363,12 @@ async def jump_wait(engine, seconds: float, *, source: str) -> bool:
                 since_push += slice_s
                 if since_push >= KEEPALIVE_EVERY:
                     since_push = 0.0
-                    pos = engine.current_position
-                    if pos is not None:
-                        try:
-                            await engine.location_service.set(pos.lat, pos.lng)
-                        except Exception:
-                            logger.debug(
-                                "jump_wait keepalive re-push failed", exc_info=True,
-                            )
+                    try:
+                        await engine.repush_position()
+                    except Exception:
+                        logger.debug(
+                            "jump_wait keepalive re-push failed", exc_info=True,
+                        )
     finally:
         if emitted:
             await engine._emit("pause_countdown_end", {"source": source})

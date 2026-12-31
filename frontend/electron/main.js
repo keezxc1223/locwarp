@@ -178,7 +178,7 @@ const ipFallback = async () => {
     }
   }
   // freeipapi.com — last resort.
-  const c = await httpsGetJson('https://freeipapi.com/api/json/')
+  const c = await httpsGetJson('https://free.freeipapi.com/api/v1/json/')
   if (c && c.latitude != null && c.longitude != null) {
     const lat = parseFloat(c.latitude); const lng = parseFloat(c.longitude)
     if (Number.isFinite(lat) && Number.isFinite(lng)) {

@@ -1,11 +1,11 @@
-﻿pymobiledevice3>=11.69.1
-fastapi>=0.165.2
-starlette>=1.10.0
-uvicorn[standard]>=0.55.0
+﻿pymobiledevice3>=11.85.0
+fastapi>=0.170.8
+starlette>=1.11.2
+uvicorn[standard]>=0.58.0
 websockets>=17.4
 gpxpy>=1.6.0
 httpx>=0.29.0
 pydantic>=2.14.4
-python-multipart>=0.0.34
+python-multipart>=0.0.37
 psutil>=6.0
 cryptography>=51.0.0
