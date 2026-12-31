@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from datetime import datetime, timezone
 
 import gpxpy
@@ -11,6 +12,64 @@ import gpxpy.gpx
 from models.schemas import Coordinate
 
 logger = logging.getLogger(__name__)
+
+
+MAX_GPX_BYTES = 20 * 1024 * 1024
+
+
+class GpxError(ValueError):
+    """The uploaded file is not a readable GPX file."""
+
+
+def decode_gpx(raw: bytes) -> str:
+    """Bytes to text, honouring a BOM or the encoding named in the XML
+    declaration. Files from older Windows tools are often not UTF-8."""
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        encodings = ["utf-16"]
+    else:
+        encodings = ["utf-8-sig"]
+        m = re.match(rb"\s*<\?xml[^>]*encoding=[\"']([\w.-]+)[\"']", raw[:200])
+        if m:
+            encodings.append(m.group(1).decode("ascii"))
+    for enc in encodings:
+        try:
+            # The declaration no longer applies once decoded, and some
+            # parsers refuse text that carries one.
+            return re.sub(r"^\s*<\?xml[^>]*\?>", "", raw.decode(enc), count=1)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    raise GpxError("unreadable text encoding")
+
+
+async def read_upload(file) -> str:
+    """The text of an uploaded GPX file, or an HTTP error the UI can show."""
+    from fastapi import HTTPException
+    raw = await file.read(MAX_GPX_BYTES + 1)
+    if len(raw) > MAX_GPX_BYTES:
+        raise HTTPException(status_code=413, detail={
+            "code": "gpx_too_large", "message": "GPX 檔案太大 (上限 20 MB)"})
+    try:
+        return decode_gpx(raw)
+    except GpxError:
+        raise invalid_gpx()
+
+
+def invalid_gpx():
+    from fastapi import HTTPException
+    return HTTPException(status_code=400, detail={
+        "code": "gpx_invalid", "message": "無法讀取這個 GPX 檔案,格式或編碼不正確"})
+
+
+def _parse(content: str):
+    try:
+        return gpxpy.parse(content)
+    except Exception as exc:
+        raise GpxError(str(exc)) from exc
+
+
+def _valid(pt) -> bool:
+    return (pt.latitude is not None and pt.longitude is not None
+            and -90 <= pt.latitude <= 90 and -180 <= pt.longitude <= 180)
 
 
 class GpxService:
@@ -27,13 +86,13 @@ class GpxService:
         The method looks at tracks first, then routes, then waypoints --
         whichever source has points wins.
         """
-        gpx = gpxpy.parse(gpx_content)
+        gpx = _parse(gpx_content)
         coords: list[Coordinate] = []
 
         # 1. Track points
         for track in gpx.tracks:
             for segment in track.segments:
-                for pt in segment.points:
+                for pt in filter(_valid, segment.points):
                     coords.append(Coordinate(lat=pt.latitude, lng=pt.longitude))
 
         if coords:
@@ -42,7 +101,7 @@ class GpxService:
 
         # 2. Route points
         for route in gpx.routes:
-            for pt in route.points:
+            for pt in filter(_valid, route.points):
                 coords.append(Coordinate(lat=pt.latitude, lng=pt.longitude))
 
         if coords:
@@ -50,7 +109,7 @@ class GpxService:
             return coords
 
         # 3. Waypoints
-        for pt in gpx.waypoints:
+        for pt in filter(_valid, gpx.waypoints):
             coords.append(Coordinate(lat=pt.latitude, lng=pt.longitude))
 
         logger.info("Parsed %d waypoints from GPX", len(coords))
@@ -64,10 +123,10 @@ class GpxService:
         if there are none, falls back to track then route points (unnamed).
         Each dict has ``lat``, ``lng``, ``name`` and ``description``.
         """
-        gpx = gpxpy.parse(gpx_content)
+        gpx = _parse(gpx_content)
         points: list[dict] = []
 
-        for pt in gpx.waypoints:
+        for pt in filter(_valid, gpx.waypoints):
             points.append({
                 "lat": pt.latitude, "lng": pt.longitude,
                 "name": pt.name or "", "description": pt.description or "",
@@ -78,14 +137,14 @@ class GpxService:
 
         for track in gpx.tracks:
             for segment in track.segments:
-                for pt in segment.points:
+                for pt in filter(_valid, segment.points):
                     points.append({"lat": pt.latitude, "lng": pt.longitude,
                                    "name": "", "description": ""})
         if points:
             return points
 
         for route in gpx.routes:
-            for pt in route.points:
+            for pt in filter(_valid, route.points):
                 points.append({"lat": pt.latitude, "lng": pt.longitude,
                                "name": "", "description": ""})
         return points

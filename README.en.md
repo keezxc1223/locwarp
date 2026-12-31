@@ -300,7 +300,8 @@ Control LocWarp from a phone browser when you are away from the PC. The "Phone c
 - A time difference indicator after crossing time zones. Click it for full time zone details.
 - **Restore**: clears the simulated location. Note that "Stop" only ends the movement and keeps the simulated location in place. Press Restore to return to the real GPS.
 - Version number, with a `NEW` badge when an update is available. Click it and press Download update to fetch the new version inside the app with a progress bar, then press Restart to switch to it. You can also get the installer yourself from GitHub or Google Drive. Nothing is downloaded until you ask for it.
-- "Log folder" button: opens `~/.locwarp/logs/` so you can attach backend.log to an issue.
+- "Export diagnostic report" button: creates a ZIP with versions, connection state and the log. Keys, coordinates, device identifiers and names are masked; attach this file when reporting a problem.
+- "Log folder" button: opens `~/.locwarp/logs/`. The raw log contains coordinates and device identifiers, so do not post it publicly.
 
 </details>
 
@@ -398,7 +399,7 @@ Nothing is downloaded until you ask for it. You can also get the installer yours
 | App crashes right at launch | Newer builds fall back to software rendering and relaunch on their own; if it still crashes, right-click the shortcut › Properties › Target and append `--no-sandbox --disable-gpu --in-process-gpu` |
 | The flag or place name does not appear | Both come from free public services that are sometimes briefly unresponsive. Teleport again a little later |
 
-When reporting a problem, include the iOS version, the connection type, and `~/.locwarp/logs/backend.log`. For Wi-Fi connection problems, also include what "Copy result" in the diagnosis window gives you.
+When reporting a problem, include the iOS version, the connection type, and the ZIP from Settings > General > Export diagnostic report. For Wi-Fi connection problems, also include what "Copy result" in the diagnosis window gives you.
 
 ### Appendix: Revealing Developer Mode by sideloading
 

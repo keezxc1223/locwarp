@@ -57,7 +57,7 @@ const AddressSearch: React.FC<AddressSearchProps> = ({ onSelect }) => {
   // Fire-and-forget: the desktop's localStorage is still the source of
   // truth for its own search calls, this only matters for the phone.
   const syncToBackend = useCallback((p: Provider, key: string, aKey: string) => {
-    setGeocodeProviderPref(p, p === 'google' ? key : '', aKey).catch(() => {
+    setGeocodeProviderPref(p, key, aKey).catch(() => {
       /* backend offline / older build — desktop search keeps working */
     });
   }, []);

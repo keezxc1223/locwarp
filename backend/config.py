@@ -1,5 +1,25 @@
+import json
+import os
 from pathlib import Path
 from typing import TypedDict
+
+
+
+def _app_version() -> str:
+    """Electron passes its own version; from source it is in package.json."""
+    v = os.environ.get("LOCWARP_VERSION", "").strip()
+    if v:
+        return v
+    try:
+        pkg = Path(__file__).resolve().parent.parent / "frontend" / "package.json"
+        return str(json.loads(pkg.read_text(encoding="utf-8"))["version"])
+    except Exception:
+        return "0.0.0"
+
+
+APP_VERSION = _app_version()
+# Identifies the app to the public map services it uses.
+APP_USER_AGENT = f"LocWarp/{APP_VERSION} (+https://github.com/keezxc1223/locwarp)"
 
 # Paths
 DATA_DIR = Path.home() / ".locwarp"
@@ -40,7 +60,7 @@ BROUTER_BASE_URL = "https://brouter.de"
 
 # Nominatim
 NOMINATIM_BASE_URL = "https://nominatim.openstreetmap.org"
-NOMINATIM_USER_AGENT = "LocWarp./0.2.200 (+https://github.com/keezxc1223/locwarp)"
+NOMINATIM_USER_AGENT = f"LocWarp./{APP_VERSION} (+https://github.com/keezxc1223/locwarp)"
 
 # Photon (komoot) — OSM-backed, no API key, more forgiving than Nominatim
 # for fuzzy / typo queries and unrestricted on User-Agent.

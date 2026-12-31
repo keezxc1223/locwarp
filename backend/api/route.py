@@ -13,7 +13,7 @@ from models.schemas import (
     SavedRoute,
 )
 from services.route_service import RouteService
-from services.gpx_service import GpxService
+from services.gpx_service import GpxError, GpxService, invalid_gpx, read_upload
 
 logger = logging.getLogger(__name__)
 
@@ -173,9 +173,14 @@ async def delete_route_category(cat_id: str):
 
 @router.post("/gpx/import")
 async def import_gpx(file: UploadFile = File(...)):
-    content = await file.read()
-    text = content.decode("utf-8")
-    coords = gpx_service.parse_gpx(text)
+    text = await read_upload(file)
+    try:
+        coords = gpx_service.parse_gpx(text)
+    except GpxError:
+        raise invalid_gpx()
+    if not coords:
+        raise HTTPException(status_code=400, detail={
+            "code": "gpx_empty", "message": "這個 GPX 檔案裡沒有座標"})
     raw_name = file.filename or "Imported GPX"
     base_name = raw_name.rsplit(".", 1)[0] if raw_name.lower().endswith(".gpx") else raw_name
     route = SavedRoute(

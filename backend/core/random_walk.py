@@ -71,8 +71,7 @@ class RandomWalkHandler:
         # past the destinations the peer already consumed so the next
         # pick continues their sequence instead of restarting from the
         # very first destination.
-        resume_snap = engine._resume_snapshot if engine._resume_snapshot and engine._resume_snapshot.get("kind") == "random_walk" else None
-        engine._resume_snapshot = None
+        resume_snap = engine.take_resume_snapshot("random_walk")
 
         engine.state = SimulationState.RANDOM_WALK
         engine.distance_traveled = 0.0
@@ -204,7 +203,7 @@ class RandomWalkHandler:
                         "Random walk: device unreachable after %d attempts, stopping",
                         consecutive_conn_errors,
                     )
-                    break
+                    raise
                 await engine._emit("connection_lost", {
                     "retry": consecutive_conn_errors,
                     "max_retries": max_consecutive_conn_errors,

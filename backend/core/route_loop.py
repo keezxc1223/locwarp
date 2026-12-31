@@ -8,7 +8,7 @@ import random
 
 from models.schemas import Coordinate, MovementMode, SimulationState
 from config import resolve_speed_profile
-from core.multi_stop import jump_wait
+from core.multi_stop import jump_resume_index, jump_wait
 
 logger = logging.getLogger(__name__)
 
@@ -95,8 +95,7 @@ class RouteLooper:
         # they were on and inherit their lap count instead of starting
         # the closed-loop traversal at coords[0] (which would teleport
         # the iPhone back to waypoints[0]).
-        resume_snap = engine._resume_snapshot if engine._resume_snapshot and engine._resume_snapshot.get("kind") == "start_loop" else None
-        engine._resume_snapshot = None
+        resume_snap = engine.take_resume_snapshot("start_loop")
 
         engine.state = SimulationState.LOOPING
         engine.total_segments = len(coords) - 1
@@ -241,7 +240,7 @@ class RouteLooper:
                 engine._route_offset_remaining = future_legs
 
                 if len(leg_coords) >= 2:
-                    await engine._move_along_route(leg_coords, speed_profile)
+                    await engine.travel(leg_coords, speed_profile)
 
                 completed_distance += leg_distance
                 engine._route_offset_remaining = 0.0
@@ -310,14 +309,16 @@ async def _run_jump_loop(
     *close_loop* is True, the final teleport returns to waypoints[0]
     (start of next lap). Stops cleanly when ``engine._stop_event`` is
     set; pause freezes both delays."""
+    snap = engine.take_resume_snapshot("start_loop")
+    first = jump_resume_index(snap, len(waypoints))
     engine.state = SimulationState.LOOPING
     engine.total_segments = len(waypoints)
-    engine.lap_count = 0
+    engine.lap_count = int(snap.get("lap_count", 0)) if snap else 0
     engine.segment_index = 0
     engine.distance_traveled = 0.0
     engine.distance_remaining = 0.0
     engine._user_waypoints = list(waypoints)
-    engine._user_waypoint_next = 1 if len(waypoints) > 1 else 0
+    engine._user_waypoint_next = first if snap else (1 if len(waypoints) > 1 else 0)
 
     await engine._emit("route_path", {
         "coords": [{"lat": wp.lat, "lng": wp.lng} for wp in waypoints],
@@ -335,7 +336,11 @@ async def _run_jump_loop(
     limit = lap_count if (lap_count is not None and lap_count > 0) else None
 
     while not engine._stop_event.is_set():
+        start_at, first = first, 0
+        engine._jump_reached = start_at
         for i, wp in enumerate(waypoints):
+            if i < start_at:
+                continue
             if engine._stop_event.is_set():
                 break
             if await jump_wait(engine, pre_delay, source="loop"):
@@ -345,6 +350,7 @@ async def _run_jump_loop(
             await engine._set_position(wp.lat, wp.lng)
             engine.segment_index = i
             engine._user_waypoint_next = min(i + 1, len(waypoints))
+            engine._jump_reached = i + 1
             await engine._emit("position_update", {
                 "lat": wp.lat, "lng": wp.lng,
                 "speed_mps": 0.0,

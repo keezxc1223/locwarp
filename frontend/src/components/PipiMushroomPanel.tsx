@@ -22,10 +22,11 @@ interface Props {
   onMarkerSizeChange: (s: PipiMarkerSize) => void;
   status: PipiLayerStatus;
   configured: boolean | null;
-  cookieInfo: Pick<PipiStatusResponse, 'source' | 'updated_at' | 'logged_in'>;
+  cookieInfo: Pick<PipiStatusResponse, 'source' | 'updated_at' | 'logged_in' | 'sync_paused'>;
   onRefresh: () => void;
   onSaveCookie: (cookie: string) => Promise<PipiCookieResult>;
   onClearCookie: () => Promise<void>;
+  onResumeSync: () => Promise<void>;
   onClose: () => void;
   t: (key: any, vars?: Record<string, string | number>) => string;
 }
@@ -99,7 +100,7 @@ function clock(ms: number): string {
 const PipiMushroomPanel: React.FC<Props> = ({
   enabled, onEnabledChange, kinds, onKindsChange, flowerFilter, onFlowerFilterChange,
   mushroomFilter, onMushroomFilterChange, facets, markerSize, onMarkerSizeChange,
-  status, configured, cookieInfo, onRefresh, onSaveCookie, onClearCookie, onClose, t,
+  status, configured, cookieInfo, onRefresh, onSaveCookie, onClearCookie, onResumeSync, onClose, t,
 }) => {
   // A stored cookie is not the same as being logged in: the login runs out.
   const expired = !!configured && cookieInfo.logged_in === false;
@@ -401,6 +402,17 @@ const PipiMushroomPanel: React.FC<Props> = ({
           {expired ? t('map.pipi_open_site') : t('map.pipi_guide_button')}
         </button>
       </div>
+      {!configured && cookieInfo.sync_paused && (
+        <div className="pipi-login-row" style={{ marginTop: 8 }}>
+          <span className="pipi-login-text">
+            <b>{t('map.pipi_paused')}</b>
+            <small>{t('map.pipi_paused_hint')}</small>
+          </span>
+          <button type="button" className="pipi-panel-btn"
+            onClick={() => { onResumeSync().catch((e: Error) => setCookieMsg({ ok: false, text: e.message })); }}
+          >{t('map.pipi_resume')}</button>
+        </div>
+      )}
       {cookieMsg && !guideOpen && (
         <div style={{ marginTop: 6, fontSize: 11, color: cookieMsg.ok ? '#8fe3a8' : '#ff8a8a', lineHeight: 1.4 }}>
           {cookieMsg.text}

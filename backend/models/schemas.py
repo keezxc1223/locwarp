@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from enum import Enum
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class Coordinate(BaseModel):
@@ -179,7 +179,10 @@ class RandomWalkRequest(BaseModel):
 class JoystickStartRequest(BaseModel):
     mode: MovementMode = MovementMode.WALKING
     speed_kmh: float | None = None
+    speed_min_kmh: float | None = None
+    speed_max_kmh: float | None = None
     udid: str | None = None
+    seed: int | None = None
 
 
 class JoystickInput(BaseModel):
@@ -262,8 +265,8 @@ class BookmarkCategory(BaseModel):
 class Bookmark(BaseModel):
     id: str = ""
     name: str
-    lat: float
-    lng: float
+    lat: float = Field(ge=-90.0, le=90.0)
+    lng: float = Field(ge=-180.0, le=180.0)
     address: str = ""
     category_id: str = "default"
     created_at: str = ""
@@ -272,6 +275,14 @@ class Bookmark(BaseModel):
     # geocode. Used to render a flag next to the bookmark. Empty = unknown
     # (legacy bookmarks or offline-added); UI simply skips the flag.
     country_code: str = ""
+
+    @field_validator("country_code", mode="before")
+    @classmethod
+    def _clean_country_code(cls, v):
+        """Two letters or nothing: the UI builds an image URL from it. A bad
+        value only loses the flag, not the bookmark."""
+        code = v.strip().lower() if isinstance(v, str) else ""
+        return code if len(code) == 2 and code.isascii() and code.isalpha() else ""
 
 
 class BookmarkMoveRequest(BaseModel):
@@ -320,16 +331,6 @@ class TimezoneInfo(BaseModel):
     gmt_offset_seconds: int  # offset vs UTC in seconds (positive = east)
     abbreviation: str = ""  # e.g. 'CST', 'EDT'
     timestamp: int = 0  # unix timestamp at the zone's current wall time
-
-
-class NearbyPoi(BaseModel):
-    id: str
-    name: str
-    category: str  # 'amenity', 'shop', 'tourism', etc.
-    subcategory: str  # 'restaurant', 'cafe', ...
-    lat: float
-    lng: float
-    distance_m: float
 
 
 class RouteOptimizeRequest(BaseModel):

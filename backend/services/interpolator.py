@@ -11,6 +11,20 @@ from models.schemas import Coordinate
 _R = 6_371_000.0
 
 
+def wrap_lng(lng: float) -> float:
+    """Bring a longitude back into [-180, 180]."""
+    return lng if -180.0 <= lng <= 180.0 else (lng + 180.0) % 360.0 - 180.0
+
+
+def lng_delta(a: float, b: float) -> float:
+    """Longitude change from *a* to *b* the short way round, so a step across
+    the 180 degree line is not a trip around the globe."""
+    d = b - a
+    if d > 180.0:
+        return d - 360.0
+    return d + 360.0 if d < -180.0 else d
+
+
 class RouteInterpolator:
     """Stateless utilities for dense-point interpolation along a polyline."""
 
@@ -128,7 +142,7 @@ class RouteInterpolator:
                 offset_in_seg = next_emit_at - cum_at_seg_start
                 frac = offset_in_seg / seg_dist
                 lat = a.lat + frac * (b.lat - a.lat)
-                lng = a.lng + frac * (b.lng - a.lng)
+                lng = wrap_lng(a.lng + frac * lng_delta(a.lng, b.lng))
                 results.append(
                     {
                         "lat": lat,
@@ -177,9 +191,10 @@ class RouteInterpolator:
         dist = random.uniform(0, jitter_meters)
 
         dlat = (dist * math.cos(angle)) / _R
-        dlng = (dist * math.sin(angle)) / (_R * math.cos(math.radians(lat)))
+        dlng = (dist * math.sin(angle)) / (_R * max(math.cos(math.radians(lat)), 1e-6))
 
-        return lat + math.degrees(dlat), lng + math.degrees(dlng)
+        new_lat = max(-90.0, min(90.0, lat + math.degrees(dlat)))
+        return new_lat, wrap_lng(lng + math.degrees(dlng))
 
     @staticmethod
     def move_point(
@@ -206,7 +221,7 @@ class RouteInterpolator:
             math.cos(d_over_r) - math.sin(rlat) * math.sin(new_lat),
         )
 
-        return math.degrees(new_lat), math.degrees(new_lng)
+        return math.degrees(new_lat), wrap_lng(math.degrees(new_lng))
 
     @staticmethod
     def random_point_in_radius(

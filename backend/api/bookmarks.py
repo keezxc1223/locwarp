@@ -250,27 +250,29 @@ async def import_bookmarks(data: dict):
 @router.post("/gpx/import")
 async def import_bookmarks_gpx(file: UploadFile = File(...)):
     """Import a GPX file as saved coordinates (one bookmark per waypoint)."""
-    from services.gpx_service import GpxService
+    from services.gpx_service import GpxError, GpxService, invalid_gpx, read_upload
 
-    content = await file.read()
-    text = content.decode("utf-8")
-    points = GpxService.parse_gpx_named(text)
+    text = await read_upload(file)
+    try:
+        points = GpxService.parse_gpx_named(text)
+    except GpxError:
+        raise invalid_gpx()
     if not points:
-        raise HTTPException(status_code=400, detail="No points found in GPX")
+        raise HTTPException(status_code=400, detail={
+            "code": "gpx_empty", "message": "這個 GPX 檔案裡沒有座標"})
 
     bm = _bm()
     raw_name = file.filename or "GPX"
     base = raw_name.rsplit(".", 1)[0] if raw_name.lower().endswith(".gpx") else raw_name
-    count = 0
-    for i, pt in enumerate(points):
-        name = pt.get("name") or (base if len(points) == 1 else f"{base} {i + 1}")
-        bm.create_bookmark(
-            name=name,
-            lat=pt["lat"],
-            lng=pt["lng"],
-            address=pt.get("description") or "",
-        )
-        count += 1
+    count = bm.create_bookmarks([
+        {
+            "name": pt.get("name") or (base if len(points) == 1 else f"{base} {i + 1}"),
+            "lat": pt["lat"],
+            "lng": pt["lng"],
+            "address": pt.get("description") or "",
+        }
+        for i, pt in enumerate(points)
+    ])
     return {"imported": count}
 
 

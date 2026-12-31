@@ -71,5 +71,5 @@ body:
   - type: textarea
     id: log
     attributes:
-      label: backend.log
-      description: 「設定」頁的「Log 資料夾」按鈕可以開啟 `~/.locwarp/logs/`,請把 backend.log 拖曳到這裡上傳。連線、移動相關的問題沒有 log 通常無法判斷原因
+      label: 診斷報告
+      description: 到「設定 > 一般」按「匯出診斷報告」,把存下來的 ZIP 拖曳到這裡上傳。金鑰、座標、裝置識別碼和名稱都已經遮掉,請不要直接上傳 backend.log。連線、移動相關的問題沒有報告通常無法判斷原因

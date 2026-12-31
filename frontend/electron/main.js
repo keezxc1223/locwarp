@@ -1,9 +1,52 @@
-const { app, BrowserWindow, Menu, shell, ipcMain, dialog } = require('electron')
+const { app, BrowserWindow, Menu, shell, ipcMain, dialog, session } = require('electron')
 const path = require('path')
 const { spawn } = require('child_process')
 const http = require('http')
 const os = require('os')
 const fs = require('fs')
+const crypto = require('crypto')
+const { pathToFileURL } = require('url')
+
+// One LocWarp at a time: a second one could neither bind the backend's port
+// nor talk to the first one's backend. Checked before anything below touches
+// the saved state. Launching again brings the open window forward.
+if (app.isPackaged && !app.requestSingleInstanceLock()) {
+  app.quit()
+  return
+}
+let relaunchAfterQuit = false
+app.on('second-instance', () => {
+  if (mainWindow) {
+    if (mainWindow.isMinimized()) mainWindow.restore()
+    mainWindow.show()
+    mainWindow.focus()
+  } else {
+    // Opened again while this one is still shutting its backend down.
+    relaunchAfterQuit = true
+  }
+})
+
+// Shared with the backend through its environment and added to our own
+// requests below, so no web page or other device can drive the backend.
+// The page itself never sees it.
+const DESKTOP_TOKEN = crypto.randomBytes(32).toString('hex')
+const BACKEND_HOST = '127.0.0.1:8777'
+const DEV_URL = 'http://localhost:5173'
+const isDev = process.argv.includes('--dev') || !app.isPackaged
+const INDEX_FILE = path.join(__dirname, '../dist/index.html')
+
+const isOwnPage = (url) => {
+  if (isDev) return url === DEV_URL || url.startsWith(DEV_URL + '/')
+  return url.split(/[?#]/)[0] === pathToFileURL(INDEX_FILE).href
+}
+
+// Every IPC call must come from our own page.
+function handle(channel, fn) {
+  ipcMain.handle(channel, (e, ...args) => {
+    if (!e.senderFrame || !isOwnPage(e.senderFrame.url)) throw new Error('forbidden')
+    return fn(e, ...args)
+  })
+}
 
 // Render-mode preference (Issue #24). Win 10 stays on software rendering
 // by default — v0.2.121/125 hit a Chromium 124 GPU-sandbox crash on
@@ -100,9 +143,7 @@ function fallbackToSoftwareAndRelaunch(why) {
   console.warn('[render-mode] ' + why + ', switching to software rendering and relaunching')
   writeRenderModePref('software')
   writeBootState({ pending: 0 })
-  try { stopBackend() } catch {}
-  app.relaunch()
-  app.exit(0)
+  relaunchNow()
 }
 
 app.on('child-process-gone', (_e, details) => {
@@ -224,7 +265,7 @@ const tryWindowsLocation = () => {
   })
 }
 
-ipcMain.handle('get-render-mode', () => {
+handle('get-render-mode', () => {
   // Surface the current saved mode + whether the OS is the one we
   // originally bypassed (Win 10), so the Settings panel can decide
   // whether to highlight this toggle as relevant.
@@ -241,18 +282,15 @@ ipcMain.handle('get-render-mode', () => {
   return { mode: effective, saved, isWin10 }
 })
 
-ipcMain.handle('set-render-mode', (_e, mode) => {
+handle('set-render-mode', (_e, mode) => {
   if (mode !== 'hardware' && mode !== 'software') return { ok: false }
   writeRenderModePref(mode)
   return { ok: true }
 })
 
-ipcMain.handle('relaunch-app', () => {
-  app.relaunch()
-  app.exit(0)
-})
+handle('relaunch-app', relaunchNow)
 
-ipcMain.handle('locate-pc', async () => {
+handle('locate-pc', async () => {
   const win = await tryWindowsLocation()
   if (win.ok) return { ...win, via: 'windows' }
   if (win.code === 'DENIED') return win
@@ -275,8 +313,9 @@ ipcMain.handle('locate-pc', async () => {
 // own in-window controls and the native menu only adds noise on Windows.
 Menu.setApplicationMenu(null)
 
-let mainWindow
+let mainWindow = null
 let backendProc = null
+let stopping = null
 
 function resolveBackendExe() {
   // In a packaged build, extraResources places files under process.resourcesPath
@@ -359,6 +398,7 @@ function startBackend() {
       cwd: path.dirname(exe),
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
+      env: { ...process.env, LOCWARP_DESKTOP_TOKEN: DESKTOP_TOKEN, LOCWARP_VERSION: app.getVersion() },
     })
   } catch (e) {
     console.error('[electron] backend spawn threw:', e)
@@ -380,27 +420,32 @@ function startBackend() {
   })
 }
 
+// Asks the backend to exit so it can save its settings and let the devices
+// go, and ends it after a few seconds if it has not. Resolves once it is gone.
 function stopBackend() {
-  if (!backendProc) return
-  try { backendProc.kill() } catch {}
-  backendProc = null
+  if (stopping) return stopping
+  const proc = backendProc
+  if (!proc) return Promise.resolve()
+  stopping = new Promise((resolve) => {
+    const kill = setTimeout(() => { try { proc.kill() } catch {} }, 4000)
+    const giveUp = setTimeout(resolve, 6000)
+    proc.once('exit', () => { clearTimeout(kill); clearTimeout(giveUp); resolve() })
+    const req = http.request(`http://${BACKEND_HOST}/api/system/shutdown`, {
+      method: 'POST', headers: { 'X-LocWarp-Desktop': DESKTOP_TOKEN }, timeout: 3000,
+    }, (res) => res.resume())
+    // Still starting, or stuck: nothing to wait for.
+    const fail = () => { try { proc.kill() } catch {} }
+    req.on('error', fail)
+    req.on('timeout', () => { req.destroy(); fail() })
+    req.end()
+  }).then(() => { backendProc = null; stopping = null })
+  return stopping
 }
 
-function waitForBackend(timeoutMs = 30000) {
-  const started = Date.now()
-  return new Promise((resolve, reject) => {
-    const tick = () => {
-      const req = http.get('http://127.0.0.1:8777/docs', (res) => {
-        res.destroy()
-        resolve()
-      })
-      req.on('error', () => {
-        if (Date.now() - started > timeoutMs) return reject(new Error('backend timeout'))
-        setTimeout(tick, 500)
-      })
-    }
-    tick()
-  })
+async function relaunchNow() {
+  await stopBackend()
+  app.relaunch()
+  app.exit(0)
 }
 
 async function createWindow() {
@@ -409,7 +454,6 @@ async function createWindow() {
   // blocked with HTTP 418. Rewrite the UA on requests to the OSM tile
   // endpoints so we can use the 'Standard' (Mapnik) style for free.
   try {
-    const { session } = require('electron')
     const OSM_HOSTS = [
       'tile.openstreetmap.org',
       'a.tile.openstreetmap.org',
@@ -423,9 +467,11 @@ async function createWindow() {
     session.defaultSession.webRequest.onBeforeSendHeaders((details, cb) => {
       try {
         const u = new URL(details.url)
-        if (OSM_HOSTS.includes(u.hostname)) {
+        if (u.host === BACKEND_HOST) {
+          details.requestHeaders['X-LocWarp-Desktop'] = DESKTOP_TOKEN
+        } else if (OSM_HOSTS.includes(u.hostname)) {
           details.requestHeaders['User-Agent'] =
-            'LocWarp/0.1.49 (+https://github.com/keezxc1223/locwarp)'
+            `LocWarp/${app.getVersion()} (+https://github.com/keezxc1223/locwarp)`
           details.requestHeaders['Referer'] = 'https://github.com/keezxc1223/locwarp'
         }
       } catch {}
@@ -457,6 +503,14 @@ async function createWindow() {
   })
   // Show the window once the first frame is painted. Combined with
   // backgroundColor above, this eliminates the blank/white boot state.
+  mainWindow.on('closed', () => { mainWindow = null })
+  // The window only ever shows our own page; anything else opens in the
+  // user's browser.
+  mainWindow.webContents.on('will-navigate', (e) => {
+    if (isOwnPage(e.url)) return
+    e.preventDefault()
+    if (/^https?:/.test(e.url)) shell.openExternal(e.url)
+  })
   mainWindow.once('ready-to-show', () => { mainWindow.show() })
   mainWindow.webContents.once('did-finish-load', markBootHealthy)
   mainWindow.webContents.on('render-process-gone', (_e, details) => {
@@ -475,16 +529,14 @@ async function createWindow() {
     return { action: 'deny' }
   })
 
-  const isDev = process.argv.includes('--dev') || !app.isPackaged
   if (isDev) {
-    mainWindow.loadURL('http://localhost:5173')
+    mainWindow.loadURL(DEV_URL)
   } else {
     // Spawn the backend in parallel and load the UI immediately. The
     // renderer already has fetch-with-retry so it rides out the backend
-    // startup race — no need to block loadFile on waitForBackend() and
-    // stare at a blank window for seconds.
+    // startup race.
     startBackend()
-    mainWindow.loadFile(path.join(__dirname, '../dist/index.html'))
+    mainWindow.loadFile(INDEX_FILE)
   }
 }
 
@@ -534,7 +586,7 @@ function isNewerVersion(a, b) {
 
 // The cookie-sync Chrome extension ships next to the app so the mushroom
 // map panel can point the user at a real folder to load in Chrome.
-ipcMain.handle('open-pipi-extension-folder', async () => {
+handle('open-pipi-extension-folder', async () => {
   const dir = app.isPackaged
     ? path.join(process.resourcesPath, 'extensions', 'pipi-cookie-sync')
     : path.join(__dirname, '..', '..', 'extensions', 'pipi-cookie-sync')
@@ -554,9 +606,9 @@ function dropCachedBlockmap() {
   try { fs.rmSync(path.join(base, 'locwarp-updater', 'current.blockmap'), { force: true }) } catch { /* next update just downloads in full */ }
 }
 
-ipcMain.handle('update-supported', () => !!getUpdater())
+handle('update-supported', () => !!getUpdater())
 
-ipcMain.handle('update-download', async () => {
+handle('update-download', async () => {
   const u = getUpdater()
   if (!u) return { ok: false, code: 'UNSUPPORTED' }
   try {
@@ -572,12 +624,12 @@ ipcMain.handle('update-download', async () => {
   }
 })
 
-ipcMain.handle('update-install', () => {
+handle('update-install', async () => {
   const u = getUpdater()
   if (!u) return { ok: false }
   // The backend exe lives in the install folder; it has to be gone before
   // the installer starts replacing files.
-  stopBackend()
+  await stopBackend()
   // Silent install, then start the new version.
   setTimeout(() => u.quitAndInstall(true, true), 400)
   return { ok: true }
@@ -585,8 +637,12 @@ ipcMain.handle('update-install', () => {
 
 app.whenReady().then(createWindow)
 app.on('window-all-closed', () => {
-  stopBackend()
   if (process.platform !== 'darwin') app.quit()
 })
-app.on('before-quit', stopBackend)
+app.on('before-quit', (e) => {
+  if (!backendProc) return
+  e.preventDefault()
+  stopBackend().then(() => app.quit())
+})
+app.on('quit', () => { if (relaunchAfterQuit) app.relaunch() })
 app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow() })

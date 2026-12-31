@@ -1,6 +1,6 @@
 import React, { useState, useCallback, useEffect, useRef, useMemo } from 'react'
 import { createPortal } from 'react-dom'
-import { useT } from './i18n'
+import { useI18n } from './i18n'
 import { routeEngineLabel } from './components/RouteEngineSelector'
 import { useWebSocket } from './hooks/useWebSocket'
 import { useDevice } from './hooks/useDevice'
@@ -87,7 +87,7 @@ const NumberField: React.FC<{
 }
 
 const App: React.FC = () => {
-  const t = useT()
+  const { t, lang } = useI18n()
   const coordSettings = useCoordSettings()
   // The phone control page cannot read this window's localStorage, so the
   // format is mirrored to the backend on launch and on every change.
@@ -104,12 +104,14 @@ const App: React.FC = () => {
   // setters only react to the primary's WS events in dual-device mode,
   // stopping the map marker from ping-ponging between both devices'
   // independently-jittered positions.
-  const sim = useSimulation(ws.subscribe, device.primaryDevice?.udid)
+  const sim = useSimulation(ws.subscribe, device.primaryDevice?.udid, ws.connected)
   const joystick = useJoystick(ws.sendMessage, sim.mode === SimMode.Joystick)
   const bm = useBookmarks()
   // A coordinate saved from the phone page lands in the same store; the
   // backend announces it so this list updates without a restart.
   const bmRefresh = bm.refresh
+  const bookmarksRef = useRef(bm.bookmarks)
+  bookmarksRef.current = bm.bookmarks
   useEffect(() => ws.subscribe((m) => {
     if (m.type === 'bookmarks_changed') bmRefresh()
   }), [ws.subscribe, bmRefresh])
@@ -250,6 +252,12 @@ const App: React.FC = () => {
         const outcome = await sim.restoreAll(udids)
         if (outcome.failed.length > 0 && outcome.ok.length === 0) {
           throw new Error(outcome.failed[0]?.reason ?? 'restore failed')
+        }
+        if (outcome.failed.length > 0) {
+          const names = outcome.failed.map((f) =>
+            device.connectedDevices.find((d) => d.udid === f.udid)?.name || f.udid.slice(0, 8))
+          showToast(t('status.restore_partial', { names: names.join(', ') }), 8000)
+          return
         }
       } else {
         await sim.restore()
@@ -1213,10 +1221,15 @@ const App: React.FC = () => {
     }
   }, [showToast])
 
+  const handleDownload = useCallback((url: string, name: string) => {
+    api.downloadFile(url, name).catch((err: any) => {
+      showToast(t('toast.download_failed', { msg: err?.message || '' }))
+    })
+  }, [showToast, t])
+
   const handleGpxExport = useCallback((id: string) => {
-    const url = api.exportGpxUrl(id)
-    window.open(url, '_blank')
-  }, [])
+    handleDownload(api.exportGpxUrl(id), 'route.gpx')
+  }, [handleDownload])
 
   const handleRoutesImportAll = useCallback(async (file: File) => {
     try {
@@ -1285,6 +1298,20 @@ const App: React.FC = () => {
       showToast(t('status.open_log_failed') + (err?.message ? `: ${err.message}` : ''))
     }
   }, [showToast, t])
+
+  const handleExportDiagnostics = useCallback(async () => {
+    try {
+      const mode = await window.electronAPI?.getRenderMode?.().catch(() => null)
+      await api.downloadDiagnostics({
+        electron: /Electron\/([\d.]+)/.exec(navigator.userAgent)?.[1] ?? '',
+        render_mode: mode?.mode ?? '',
+        language: lang,
+      })
+      showToast(t('diag_report.done'), 6000)
+    } catch (err: any) {
+      showToast(t('diag_report.failed', { msg: err?.message || '' }), 6000)
+    }
+  }, [showToast, t, lang])
 
   const handleBookmarkImport = useCallback(async (file: File) => {
     try {
@@ -1490,6 +1517,7 @@ const App: React.FC = () => {
         {activePage === 'settings' && (
           <SettingsPage
             onOpenLogFolder={handleOpenLog}
+            onExportDiagnostics={handleExportDiagnostics}
             onEnableDeveloperMode={async () => {
               const target = device.connectedDevice?.udid
               if (!target) {
@@ -1655,9 +1683,12 @@ const App: React.FC = () => {
               // the wrong country while the async lookup is in flight.
               patch.country_code = ''
             }
+            const saved = bm.updateBookmark(id, patch)
+            saved.catch((err: any) => showToast(err?.message || t('toast.save_failed')))
             if (needsGeocode) {
               ;(async () => {
                 try {
+                  await saved
                   const geo = await Promise.race([
                     api.reverseGeocode(patch.lat, patch.lng),
                     new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000)),
@@ -1665,13 +1696,15 @@ const App: React.FC = () => {
                   const cc = geo && (geo as any).country_code
                     ? String((geo as any).country_code).toLowerCase()
                     : ''
-                  if (cc) {
-                    await bm.updateBookmark(id, { ...patch, country_code: cc } as any)
+                  // Edited, moved or deleted again while the lookup ran:
+                  // add the flag to what is stored now, or not at all.
+                  const now = bookmarksRef.current.find((b) => b.id === id)
+                  if (cc && now && now.lat === patch.lat && now.lng === patch.lng) {
+                    await bm.updateBookmark(id, { ...now, country_code: cc } as any)
                   }
                 } catch { /* ignore */ }
               })()
             }
-            bm.updateBookmark(id, patch)
           }}
           onCategoryAdd={(name: string) => {
             // Pick a random preset color at creation so different categories
@@ -1713,17 +1746,18 @@ const App: React.FC = () => {
             if (!cat) return
             bm.reorderBookmarksInCategory(cat.id, orderedIds)
           }}
+          onDownload={handleDownload}
           onCategoryExportGpx={(name: string) => {
             const cat = bm.categories.find((c) => c.name === name)
             if (!cat) return
-            window.open(api.bookmarkCategoryGpxExportUrl(cat.id), '_blank')
+            handleDownload(api.bookmarkCategoryGpxExportUrl(cat.id), 'coordinates.gpx')
           }}
           onCategoriesExportGpxZip={(names: string[]) => {
             const ids = names
               .map((n) => bm.categories.find((c) => c.name === n)?.id)
               .filter((x): x is string => !!x)
             if (ids.length === 0) return
-            window.open(api.bookmarkCategoriesGpxZipUrl(ids), '_blank')
+            handleDownload(api.bookmarkCategoriesGpxZipUrl(ids), 'coordinates.zip')
           }}
           bookmarkShowOnMap={showBookmarkPins}
           onBookmarkShowOnMapChange={setShowBookmarkPins}
@@ -2102,7 +2136,9 @@ const App: React.FC = () => {
                             sim.waypoints.map((w: any) => ({ lat: w.lat, lng: w.lng })),
                             sim.moveMode, true, sim.routeEngine, sim.straightLine,
                           )
-                          if (res?.waypoints?.length) {
+                          if (res?.waypoints?.length !== sim.waypoints.length) {
+                            showToast(t('toast.route_optimize_failed'))
+                          } else {
                             sim.setWaypoints(res.waypoints)
                             const baseMsg = t('toast.route_optimized')
                             // When the duration matrix fell back to

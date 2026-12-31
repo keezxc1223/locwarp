@@ -4,23 +4,37 @@ const API = 'http://127.0.0.1:8777'
 
 // Connection-refused means backend isn't up yet, retry with backoff.
 // Other HTTP errors (4xx/5xx) are real errors and propagate immediately.
+// Once the backend has answered, a dropped connection no longer tells
+// whether it had already acted, so only reads are sent again: a repeated
+// POST could add an entry twice or restart a movement.
+let backendSeen = false
 async function fetchWithRetry(url: string, opts: RequestInit, maxAttempts = 15): Promise<Response> {
-  let lastErr: unknown
   for (let i = 0; i < maxAttempts; i++) {
     try {
-      return await fetch(url, opts)
-    } catch (e) {
-      lastErr = e
+      const res = await fetch(url, opts)
+      backendSeen = true
+      return res
+    } catch {
+      if (backendSeen && opts.method !== 'GET') break
       const delay = Math.min(500 + i * 300, 2000)
       await new Promise((r) => setTimeout(r, delay))
     }
   }
-  throw lastErr ?? new Error('fetch failed')
+  throw new Error(formatError({ code: 'backend_unreachable' }, 'fetch failed'))
 }
 
 // Bilingual backend error code → user-facing message.
 // Looks up the currently selected language from localStorage (set by i18n/index.ts).
 const ERROR_I18N: Record<string, { zh: string; en: string }> = {
+  backend_unreachable: { zh: '背景服務沒有回應,請確認動作是否完成再試一次。持續發生請重新啟動 LocWarp', en: 'The background service did not answer. Check whether the action took effect before trying again; restart LocWarp if this keeps happening' },
+  desktop_only: { zh: '這個功能只能在 LocWarp 視窗中使用', en: 'This is only available inside the LocWarp window' },
+  restore_failed: { zh: '還原失敗,裝置可能仍停在模擬位置。請確認連線後再按一次還原', en: 'Restore failed, the device may still be at the simulated location. Check the connection and restore again' },
+  device_unreachable: { zh: '位置送不到裝置,已停止移動。請確認連線後再試', en: 'The location could not reach the device, movement stopped. Check the connection and try again' },
+  save_failed: { zh: '無法寫入資料檔,這次的變更沒有存下來。請確認磁碟空間與資料夾權限', en: 'The data file could not be written, this change was not saved. Check disk space and folder permissions' },
+  gpx_invalid: { zh: '無法讀取這個 GPX 檔,格式不正確', en: 'This GPX file could not be read, its format is not valid' },
+  gpx_empty: { zh: '這個 GPX 檔裡沒有座標', en: 'This GPX file has no coordinates' },
+  gpx_too_large: { zh: 'GPX 檔太大 (上限 20 MB)', en: 'The GPX file is too large (limit 20 MB)' },
+  diagnostics_failed: { zh: '無法產生診斷報告,請改用「Log 資料夾」', en: 'The diagnostic report could not be created, use the Log folder instead' },
   python313_missing: { zh: '需要 Python 3.13+ 才能啟動 WiFi Tunnel', en: 'Python 3.13+ is required to start the Wi-Fi tunnel' },
   tunnel_script_missing: { zh: '找不到 wifi_tunnel.py 腳本', en: 'wifi_tunnel.py script not found' },
   tunnel_spawn_failed: { zh: '無法啟動 Tunnel 進程', en: 'Failed to spawn tunnel process' },
@@ -94,7 +108,7 @@ function maybeAttachDevModeHint(msg: string): string {
   return msg
 }
 
-function formatError(detail: unknown, fallback: string): string {
+export function formatError(detail: unknown, fallback: string): string {
   if (typeof detail === 'string') return maybeAttachDevModeHint(detail)
   if (detail && typeof detail === 'object') {
     const d = detail as { code?: string; reason?: string; message?: string }
@@ -277,8 +291,8 @@ export const flower = (waypoints: { lat: number; lng: number }[], mode: string, 
   })
 export const randomWalk = (center: { lat: number; lng: number }, radius_m: number, mode: string, speed?: SpeedOpts, pause?: PauseOpts, udid?: string, seed?: number | null, straightLine?: boolean, routeEngine?: string, centerMode?: string, forward?: { enabled: boolean; turnDeg: number }) =>
   request<any>('POST', '/api/location/randomwalk', { center, radius_m, mode, ...sp(speed), ...pp(pause), ...sl(straightLine), ...re(routeEngine), ...ud(udid), ...(seed != null ? { seed } : {}), ...(centerMode ? { center_mode: centerMode } : {}), ...(forward?.enabled ? { forward_enabled: true, forward_turn_deg: forward.turnDeg } : {}) })
-export const joystickStart = (mode: string, udid?: string) =>
-  request<any>('POST', '/api/location/joystick/start', { mode, ...ud(udid) })
+export const joystickStart = (mode: string, speed?: SpeedOpts, udid?: string) =>
+  request<any>('POST', '/api/location/joystick/start', { mode, ...sp(speed), ...ud(udid) })
 export const joystickStop = (udid?: string) => request<any>('POST', `/api/location/joystick/stop${qs(udid)}`)
 export const pauseSim = (udid?: string) => request<any>('POST', `/api/location/pause${qs(udid)}`)
 export const resumeSim = (udid?: string) => request<any>('POST', `/api/location/resume${qs(udid)}`)
@@ -292,6 +306,19 @@ export const insertWaypoint = (after_index: number, lat: number, lng: number, ud
   request<{ ok: boolean; mode?: 'live' | 'deferred'; splice_in_past?: boolean; reason?: string }>(
     'POST', '/api/location/insert_waypoint', { after_index, lat, lng, ...ud(udid) },
   )
+export interface DeviceActivity {
+  udid: string
+  connection_type: string
+  state: string
+  is_primary: boolean
+  following: boolean
+  holding: boolean
+  last_write_at: number | null
+  last_write_error: string | null
+  restore_status: 'pending' | 'confirmed' | 'not_needed' | 'failed' | null
+}
+export const getDeviceActivity = () =>
+  request<{ now: number; devices: DeviceActivity[] }>('GET', '/api/location/devices')
 export const getStatus = (udid?: string) => request<any>('GET', `/api/location/status${qs(udid)}`)
 
 // Cooldown
@@ -321,11 +348,13 @@ export const searchAddress = (q: string) => {
     arcgisKey = localStorage.getItem('locwarp.arcgis_geocode_key') || ''
   } catch { /* storage disabled */ }
   if (provider === 'google' && !googleKey) provider = 'arcgis'
-  const params = new URLSearchParams({ q, provider })
-  if (provider === 'google') params.set('google_key', googleKey)
+  // In the body, so a key never ends up in a URL that gets logged.
   // ArcGIS works keyless; the user's own key is optional.
-  if (provider === 'arcgis' && arcgisKey) params.set('arcgis_key', arcgisKey)
-  return request<any[]>('GET', `/api/geocode/search?${params.toString()}`)
+  return request<any[]>('POST', '/api/geocode/search', {
+    q, provider,
+    ...(provider === 'google' ? { google_key: googleKey } : {}),
+    ...(provider === 'arcgis' && arcgisKey ? { arcgis_key: arcgisKey } : {}),
+  })
 }
 // The backend caches reverse results per ~100 m cell. Pass precise=true
 // when the label names a saved spot or answers "what's here", so a
@@ -434,6 +463,33 @@ export const getInitialPosition = () =>
   request<{ position: { lat: number; lng: number } | null }>('GET', '/api/location/settings/initial-position')
 export const setInitialPosition = (lat: number | null, lng: number | null) =>
   request<{ position: { lat: number; lng: number } | null }>('PUT', '/api/location/settings/initial-position', { lat, lng })
+
+// Save a backend file. Fetched by the page itself: an external browser is
+// not allowed to talk to the backend.
+export async function downloadFile(url: string, fallbackName: string, opts: RequestInit = { method: 'GET' }): Promise<void> {
+  const res = await fetchWithRetry(url, opts)
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }))
+    throw new Error(formatError(err.detail, res.statusText))
+  }
+  const cd = res.headers.get('Content-Disposition') || ''
+  const star = /filename\*=UTF-8''([^;]+)/i.exec(cd)
+  let name = /filename="([^"]+)"/i.exec(cd)?.[1] || fallbackName
+  if (star) { try { name = decodeURIComponent(star[1]) } catch { /* keep the plain name */ } }
+  const href = URL.createObjectURL(await res.blob())
+  const a = document.createElement('a')
+  a.href = href
+  a.download = name
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(href), 60_000)
+}
+
+export const downloadDiagnostics = (info: { electron: string; render_mode: string; language: string }) =>
+  downloadFile(`${API}/api/system/diagnostics`, 'locwarp-diagnostics.zip', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(info),
+  })
 
 export const openLog = () => request<{ status: string; path: string }>('POST', '/api/system/open-log')
 export const openLogFolder = () => request<{ status: string; path: string }>('POST', '/api/system/open-log-folder')
@@ -566,9 +622,12 @@ export interface PipiStatusResponse {
   updated_at: number | null
   // false: a cookie is stored but the site no longer accepts it.
   logged_in?: boolean | null
+  // The user cleared the cookie: the extension's pushes are ignored.
+  sync_paused?: boolean
 }
 export const pipiStatus = () => pipiRequest<PipiStatusResponse>('GET', '/api/pipi/status')
 export const pipiSetCookie = (cookie: string) => pipiRequest<PipiCookieResult>('PUT', '/api/pipi/cookie', { cookie })
+export const pipiResumeSync = () => pipiRequest<unknown>('POST', '/api/pipi/resume-sync')
 export const pipiClearCookie = () => pipiRequest<{ configured: boolean }>('DELETE', '/api/pipi/cookie')
 export const pipiItems = (
   b: { north: number; south: number; east: number; west: number; zoom: number },

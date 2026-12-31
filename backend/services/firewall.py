@@ -90,6 +90,27 @@ New-NetFirewallRule -Name $env:LOCWARP_FW_RULE_ID `
 @{ removed = $removed } | ConvertTo-Json -Compress
 """
 
+# The phone page. Limited to this exe and to the local network; a home WiFi
+# is often classified as Public, so that profile has to be included. An older
+# version of the rule (any program, any address) is replaced.
+PHONE_RULE_NAME = "LocWarp Phone Control"
+_PS_PHONE = _PS_PRELUDE + r"""
+$removed = 0
+foreach ($r in @(Get-OwnRules)) {
+    if ([string]$r.Direction -eq 'Inbound' -and [string]$r.Action -eq 'Block') {
+        $r | Remove-NetFirewallRule
+        $removed++
+    }
+}
+Get-NetFirewallRule -DisplayName $env:LOCWARP_FW_RULE_NAME -ErrorAction SilentlyContinue |
+    Remove-NetFirewallRule
+New-NetFirewallRule -DisplayName $env:LOCWARP_FW_RULE_NAME `
+    -Direction Inbound -Action Allow -Program $exe `
+    -Protocol TCP -LocalPort $env:LOCWARP_FW_PORT `
+    -RemoteAddress LocalSubnet -Profile Private,Public | Out-Null
+@{ removed = $removed } | ConvertTo-Json -Compress
+"""
+
 
 def own_exe() -> str:
     """The executable Windows Firewall sees for this process."""
@@ -106,7 +127,7 @@ def is_admin() -> bool:
         return False
 
 
-def _run_ps(script: str, exe: str) -> dict:
+def _run_ps(script: str, exe: str, rule_name: str = RULE_DISPLAY_NAME, port: int = MDNS_PORT) -> dict:
     """Run a PowerShell script and parse the JSON object it prints.
 
     Raises:
@@ -116,8 +137,8 @@ def _run_ps(script: str, exe: str) -> dict:
     env.update({
         "LOCWARP_FW_EXE": exe,
         "LOCWARP_FW_RULE_ID": RULE_ID,
-        "LOCWARP_FW_RULE_NAME": RULE_DISPLAY_NAME,
-        "LOCWARP_FW_PORT": str(MDNS_PORT),
+        "LOCWARP_FW_RULE_NAME": rule_name,
+        "LOCWARP_FW_PORT": str(port),
     })
     proc = subprocess.run(
         ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
@@ -253,6 +274,21 @@ def repair(exe: str | None = None) -> tuple[bool, str]:
         RULE_DISPLAY_NAME, exe or own_exe(), result.get("removed", 0),
     )
     return True, "repaired"
+
+
+def allow_phone(port: int, exe: str | None = None) -> tuple[bool, str]:
+    """Let phones on the local network reach the phone page. Only touches
+    rules bound to this exe and LocWarp's own rule. Codes as in repair()."""
+    if sys.platform != "win32":
+        return False, "unsupported"
+    if not is_admin():
+        return False, "need_admin"
+    try:
+        _run_ps(_PS_PHONE, exe or own_exe(), PHONE_RULE_NAME, port)
+    except Exception as e:
+        logger.warning("Firewall rule for the phone page failed: %s", e)
+        return False, str(e)
+    return True, "rule added"
 
 
 def ensure_mdns_allowed() -> str:

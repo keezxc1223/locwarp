@@ -49,19 +49,38 @@ def is_port_open(port):
         return False
 
 
+def listening_pids(port):
+    """PIDs listening on exactly this port."""
+    out = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True).stdout
+    pids = set()
+    for line in out.splitlines():
+        parts = line.split()
+        # The state column is translated on some systems; a listening socket
+        # always has port 0 on the remote side.
+        if len(parts) >= 5 and parts[1].endswith(f":{port}") and parts[2].endswith(":0") and parts[-1].isdigit():
+            pids.add(int(parts[-1]))
+    pids.discard(0)
+    return pids
+
+
+def is_ours(pid, port):
+    """Whether this process was started from this LocWarp folder."""
+    cmd = f"$p=Get-CimInstance Win32_Process -Filter 'ProcessId={pid}'; $p.ExecutablePath; $p.CommandLine; " \
+          f"(Get-CimInstance Win32_Process -Filter \"ProcessId=$($p.ParentProcessId)\").CommandLine"
+    out = subprocess.run(["powershell", "-NoProfile", "-Command", cmd], capture_output=True, text=True,
+                         errors="replace").stdout.lower()
+    return ROOT.lower() in out or (port == 8777 and ("main.py" in out or "locwarp-backend" in out))
+
+
 def kill_port(port):
-    """清理佔用指定 port 的進程"""
-    if os.name == "nt":
-        result = subprocess.run(
-            f'netstat -ano | findstr ":{port}" | findstr "LISTENING"',
-            capture_output=True, text=True, shell=True,
-        )
-        for line in result.stdout.strip().splitlines():
-            parts = line.split()
-            if parts:
-                pid = parts[-1]
-                subprocess.run(f"taskkill /pid {pid} /f",
-                               shell=True, capture_output=True)
+    """結束佔用指定 port 的 LocWarp 進程,其他程式不動"""
+    if os.name != "nt":
+        return
+    for pid in listening_pids(port):
+        if is_ours(pid, port):
+            subprocess.run(["taskkill", "/pid", str(pid), "/t", "/f"], capture_output=True)
+        else:
+            print(f"  [!] Port {port} 正被其他程式使用 (PID {pid}),請先關閉它")
 
 
 def wait_for_port(port, label, timeout=60):

@@ -1,3 +1,4 @@
+import asyncio
 import logging
 
 import httpx
@@ -15,9 +16,9 @@ from services.geocoding import GeocodingService
 from services.geo_extras import (
     _HAVERSINE_PROFILE_SPEED_MPS,
     get_timezone,
+    complete_matrix,
     haversine_duration_matrix,
-    optimize_order_exact,
-    optimize_order_nearest_neighbor,
+    optimize_order,
     osrm_table,
     valhalla_matrix,
 )
@@ -33,8 +34,6 @@ async def search_address(
     q: str,
     limit: int = 5,
     provider: str = "arcgis",
-    google_key: str | None = None,
-    arcgis_key: str | None = None,
 ):
     """Forward geocode.
 
@@ -42,9 +41,25 @@ async def search_address(
     key), ``nominatim`` (free, no key),
     ``photon`` (also free / no key, fuzzy-friendly OSM mirror at
     komoot.io), or ``google`` (requires `google_key`, 10k events/month
-    free tier on Google's Essentials plan).
+    free tier on Google's Essentials plan). Keys go through POST /search.
     """
-    return await geocoding_service.search(q, limit, provider, google_key, arcgis_key)
+    return await geocoding_service.search(q, limit, provider)
+
+
+class SearchRequest(BaseModel):
+    q: str = Field(min_length=1, max_length=500)
+    limit: int = Field(default=5, ge=1, le=50)
+    provider: str = "arcgis"
+    google_key: str | None = None
+    arcgis_key: str | None = None
+
+
+@router.post("/search", response_model=list[GeocodingResult])
+async def search_address_with_key(req: SearchRequest):
+    """Same as GET, for searches that carry the user's own API key: in the
+    body it does not end up in access logs, as it would in the URL."""
+    return await geocoding_service.search(
+        req.q, req.limit, req.provider, req.google_key, req.arcgis_key)
 
 
 @router.get("/reverse", response_model=GeocodingResult | None)
@@ -54,8 +69,8 @@ async def reverse_geocode(lat: float, lng: float, precise: bool = False):
 
 class ProviderPref(BaseModel):
     provider: str = Field(pattern="^(arcgis|nominatim|photon|google)$")
-    google_key: str = ""
-    # None leaves the stored ArcGIS key alone, "" clears it.
+    # For both keys: None leaves the stored one alone, "" clears it.
+    google_key: str | None = None
     arcgis_key: str | None = None
 
 
@@ -79,13 +94,8 @@ async def set_provider_pref(pref: ProviderPref):
     phone/geocode."""
     from main import app_state
     app_state._geocode_provider = pref.provider
-    # Only overwrite the stored key when one is supplied so the user can
-    # toggle Google off / on without re-entering it.
-    if pref.google_key:
+    if pref.google_key is not None:
         app_state._google_geocode_key = pref.google_key.strip()
-    elif pref.provider != "google":
-        # Allow explicit clear when switching away from google.
-        pass
     if pref.arcgis_key is not None:
         app_state._arcgis_geocode_key = pref.arcgis_key.strip()
     app_state.save_settings()
@@ -94,7 +104,7 @@ async def set_provider_pref(pref: ProviderPref):
 
 @router.get("/timezone", response_model=TimezoneInfo | None)
 async def timezone_lookup(lat: float, lng: float):
-    """Return IANA timezone + UTC offset for a coordinate (TimezoneDB)."""
+    """Return IANA timezone + UTC offset for a coordinate (Open-Meteo)."""
     return await get_timezone(lat, lng)
 
 
@@ -164,7 +174,7 @@ async def real_location():
                     last_err = f"{name} returned no location"
                     continue
                 lat, lng, city, country = result
-                logger.info("real-location resolved via %s: %.4f, %.4f (%s)", name, lat, lng, city)
+                logger.info("real-location resolved via %s", name)
                 return {"lat": lat, "lng": lng, "city": city, "country": country}
             except Exception as exc:
                 last_err = f"{name}: {exc}"
@@ -196,60 +206,35 @@ async def route_optimize(req: RouteOptimizeRequest):
     # forcing a "straight-line estimate" label on every optimize.
     engine = (req.engine or "osrm").lower()
     durations: list[list[float]] | None = None
+    used_estimate = False
     if req.straight_line:
         # Straight-line mode moves crow-flight, so order by haversine distance.
         # Road-based duration ordering is wrong for straight-line travel; here
         # haversine is the true distance, so this is NOT a fallback estimate.
         durations = haversine_duration_matrix(req.waypoints, req.profile)
-    elif engine == "valhalla":
-        durations = await valhalla_matrix(req.waypoints, req.profile)
-        if not durations:
-            logger.info(
-                "route_optimize: Valhalla matrix unavailable for %d waypoints, trying OSRM /table",
-                len(req.waypoints),
-            )
-            durations = await osrm_table(req.waypoints, req.profile)
-    elif engine == "brouter":
-        # BRouter has no matrix endpoint, so reach for OSRM /table first
-        # (closest in semantics to BRouter's road-aware costing) and
-        # then Valhalla as a second fallback.
-        logger.info(
-            "route_optimize: BRouter has no matrix API; using OSRM /table for ordering of %d waypoints",
-            len(req.waypoints),
-        )
-        durations = await osrm_table(req.waypoints, req.profile)
-        if not durations:
-            durations = await valhalla_matrix(req.waypoints, req.profile)
-    else:  # osrm
-        durations = await osrm_table(req.waypoints, req.profile)
-        if not durations:
-            logger.info(
-                "route_optimize: OSRM /table unavailable, trying Valhalla matrix for %d waypoints",
-                len(req.waypoints),
-            )
-            durations = await valhalla_matrix(req.waypoints, req.profile)
-
-    used_estimate = False
-    if not durations:
-        durations = haversine_duration_matrix(req.waypoints, req.profile)
-        used_estimate = True
-        logger.info(
-            "route_optimize: all matrix engines unavailable, using haversine fallback for %d waypoints (engine=%s)",
-            len(req.waypoints), engine,
-        )
-
-    # Brute-force optimal up to 8 points, heuristic beyond. With the
-    # haversine matrix the brute-force is still cheap (8! = 40320 perms).
-    if len(req.waypoints) <= 8:
-        order = optimize_order_exact(durations, req.keep_first)
     else:
-        order = optimize_order_nearest_neighbor(durations, req.keep_first)
+        # BRouter has no matrix endpoint; OSRM is the closest to its costing.
+        sources = [("OSRM", osrm_table), ("Valhalla", valhalla_matrix)]
+        if engine == "valhalla":
+            sources.reverse()
+        for name, fetch in sources:
+            durations, used_estimate = complete_matrix(
+                await fetch(req.waypoints, req.profile), req.waypoints, req.profile)
+            if durations:
+                break
+            logger.info("route_optimize: %s matrix unavailable for %d waypoints", name, len(req.waypoints))
+        if not durations:
+            durations = haversine_duration_matrix(req.waypoints, req.profile)
+            used_estimate = True
+
+    # Up to a second of pure computation for many points: off the event loop,
+    # which is also moving the devices.
+    order = await asyncio.to_thread(optimize_order, durations, req.keep_first)
 
     reordered = [req.waypoints[i] for i in order]
     total_duration = 0.0
     for a, b in zip(order, order[1:]):
-        d = durations[a][b] or 0.0
-        total_duration += d
+        total_duration += durations[a][b]
 
     # Reconstruct an estimated road distance from the duration matrix using
     # each engine's natural-walking baseline. The frontend re-derives ETA

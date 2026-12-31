@@ -7,6 +7,7 @@ import logging
 import math
 
 from models.schemas import Coordinate, MovementMode, SimulationState
+from services.interpolator import wrap_lng
 from config import resolve_speed_profile
 from core.multi_stop import jump_wait
 
@@ -25,7 +26,10 @@ def _circle_points(center: Coordinate, radius_m: float, segments: int) -> list[C
         ang = 2.0 * math.pi * k / segments
         dlat = (radius_m * math.cos(ang)) / 111_320.0
         dlng = (radius_m * math.sin(ang)) / (111_320.0 * coslat)
-        pts.append(Coordinate(lat=center.lat + dlat, lng=center.lng + dlng))
+        pts.append(Coordinate(
+            lat=max(-90.0, min(90.0, center.lat + dlat)),
+            lng=wrap_lng(center.lng + dlng),
+        ))
     return pts
 
 
@@ -97,8 +101,15 @@ class FlowerHandler:
                 rng=sync_rng,
             )
 
+        # Taking over after a reconnect: keep the finished rounds and carry on
+        # with the flower that was interrupted.
+        snap = engine.take_resume_snapshot("flower")
+        first_round = min(int(snap.get("lap_count", 0)), rounds - 1) if snap else 0
+        first_flower = min(int(snap.get("flower_index", 0)), len(waypoints) - 1) if snap else 0
+
         engine.state = SimulationState.FLOWER
-        engine.lap_count = 0
+        engine.lap_count = first_round
+        engine._flower_index = first_flower
         engine.segment_index = 0
         engine.total_segments = len(waypoints)
         engine.distance_traveled = 0.0
@@ -129,15 +140,11 @@ class FlowerHandler:
             pre_wait, post_wait, "teleport" if teleport else "walk", profile_name,
         )
 
-        class _PushFailed(Exception):
-            """A route leg gave up on repeated push failures."""
-
         async def _walk(coords: list[Coordinate]) -> None:
             engine._user_waypoints = []
             engine._user_waypoint_next = 0
+            # Raises RoutePushFailed when the leg could not be finished.
             await engine._move_along_route(coords, _pick_profile())
-            if engine._route_push_failed and not engine._stop_event.is_set():
-                raise _PushFailed()
 
         async def _visit(idx: int, wp: Coordinate) -> bool:
             """Run one flower. Returns True when the mode should stop."""
@@ -203,12 +210,15 @@ class FlowerHandler:
 
         total_flowers = len(waypoints)
         aborted = False
-        for r in range(rounds):
+        for r in range(first_round, rounds):
             if aborted or engine._stop_event.is_set():
                 break
             for idx, wp in enumerate(waypoints):
+                if r == first_round and idx < first_flower:
+                    continue
                 if engine._stop_event.is_set():
                     break
+                engine._flower_index = idx
 
                 conn_errors = 0
                 stopped = False
@@ -231,8 +241,7 @@ class FlowerHandler:
                                 "Flower: device unreachable after %d attempts, stopping",
                                 conn_errors,
                             )
-                            stopped = True
-                            break
+                            raise
                         await engine._emit("connection_lost", {
                             "retry": conn_errors,
                             "max_retries": max_conn_errors,

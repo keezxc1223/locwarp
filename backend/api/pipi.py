@@ -57,6 +57,7 @@ async def status():
         # before that. False means the login expired: the extension sends
         # a fresh cookie when it sees it, and the panel says so.
         "logged_in": _client().login_ok if configured else None,
+        "sync_paused": app_state._pipi_sync_paused,
     }
 
 
@@ -86,6 +87,13 @@ async def set_cookie(body: CookieBody, request: Request):
     isn't logged in would silently overwrite a working cookie."""
     _require_local(request)
     from main import app_state
+    if request.headers.get("origin", "").startswith("chrome-extension://"):
+        body.source = "extension"
+    if body.source == "extension" and app_state._pipi_sync_paused:
+        # The user cleared the login here. This answer makes the extension
+        # treat its cookie as refused and wait instead of retrying.
+        return {"configured": False, "logged_in": False,
+                "error": "pipi_login_required", "adopted": False}
     # Validate before touching the client so a bad paste can't wipe a
     # working cookie.
     if not parse_cookie_header(body.cookie):
@@ -111,6 +119,7 @@ async def set_cookie(body: CookieBody, request: Request):
         client.last_ok_at = time.monotonic()
     app_state._pipi_cookie = header
     app_state._pipi_cookie_source = body.source
+    app_state._pipi_sync_paused = False
     app_state._pipi_cookie_updated_at = int(time.time() * 1000)
     app_state.save_settings()
     return {"configured": True, "logged_in": error is None, "error": error, "adopted": True}
@@ -124,8 +133,19 @@ async def clear_cookie(request: Request):
     app_state._pipi_cookie = ""
     app_state._pipi_cookie_source = None
     app_state._pipi_cookie_updated_at = None
+    app_state._pipi_sync_paused = True
     app_state.save_settings()
     return {"configured": False}
+
+
+@router.post("/resume-sync")
+async def resume_sync(request: Request):
+    """Accept cookies from the Chrome extension again after a clear."""
+    _require_local(request)
+    from main import app_state
+    app_state._pipi_sync_paused = False
+    app_state.save_settings()
+    return {"sync_paused": False}
 
 
 @router.get("/items")

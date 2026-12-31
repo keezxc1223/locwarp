@@ -71,8 +71,11 @@ class LocationService(ABC):
         """Simulate the device location to the given coordinates."""
 
     @abstractmethod
-    async def clear(self) -> None:
-        """Stop simulating and restore the real device location."""
+    async def clear(self) -> bool | None:
+        """Stop simulating and restore the real device location.
+
+        Returns False when there was nothing to clear: this connection never
+        sent a location, so no command went to the device."""
 
 
 class DvtLocationService(LocationService):
@@ -215,11 +218,11 @@ class DvtLocationService(LocationService):
             logger.exception("Failed to set DVT simulated location")
             raise
 
-    async def clear(self) -> None:
+    async def clear(self) -> bool | None:
         """Clear the simulated location via the DVT instrument channel."""
         if not self._active:
             logger.debug("DVT clear called but no simulation is active")
-            return
+            return False
         try:
             sim = await self._ensure_instrument()
             await sim.clear()
@@ -332,11 +335,11 @@ class LegacyLocationService(LocationService):
             reason=DeviceLostError.REASON_LOCKDOWN_DEAD,
         ) from last_exc
 
-    async def clear(self) -> None:
+    async def clear(self) -> bool | None:
         """Clear the simulated location using the legacy service."""
         if not self._active:
             logger.debug("Legacy clear called but no simulation is active")
-            return
+            return False
         try:
             await self._send_clear()
             self._active = False
@@ -347,8 +350,12 @@ class LegacyLocationService(LocationService):
             try:
                 await self._send_clear()
                 self._active = False
-            except Exception:
+            except Exception as retry_exc:
                 logger.exception("Legacy clear failed after reconnect")
+                raise DeviceLostError(
+                    f"Legacy location clear failed: {retry_exc}",
+                    reason=DeviceLostError.REASON_LOCKDOWN_DEAD,
+                ) from retry_exc
         except Exception:
             logger.exception("Failed to clear legacy simulated location")
             raise

@@ -20,7 +20,7 @@ from pathlib import Path
 
 from config import ROUTES_FILE
 from models.schemas import RouteCategory, RouteStore, SavedRoute
-from services.json_safe import safe_load_json, safe_write_json
+from services.json_safe import StorageError, safe_load_json, safe_write_json, salvage
 
 logger = logging.getLogger(__name__)
 
@@ -63,11 +63,11 @@ class RouteManager:
         #   - new:  {"routes": [...], "categories": [...]}
         #   - old:  {"routes": [...]}
         # In both cases pydantic fills missing fields with defaults.
-        try:
-            store = RouteStore(**data)
-        except Exception as exc:
-            logger.warning("Route payload failed schema validation: %s", exc)
-            return
+        path = Path(ROUTES_FILE)
+        store = RouteStore(
+            categories=salvage(path, data, "categories", RouteCategory),
+            routes=salvage(path, data, "routes", SavedRoute),
+        )
 
         # Guarantee a default category exists. Old files won't have one,
         # and even new files might if a user manually deleted everything.
@@ -90,7 +90,8 @@ class RouteManager:
 
     def _save(self) -> None:
         payload = json.loads(self.store.model_dump_json())
-        safe_write_json(Path(ROUTES_FILE), payload)
+        if not safe_write_json(Path(ROUTES_FILE), payload):
+            raise StorageError("routes.json could not be written")
 
     # ------------------------------------------------------------------
     # Categories
@@ -304,16 +305,22 @@ class RouteManager:
           - A route pointing at an unknown category_id falls back to default.
         """
         try:
-            incoming = RouteStore(**json.loads(data))
-        except Exception as exc:
+            raw = json.loads(data)
+        except ValueError as exc:
             logger.error("Invalid route JSON: %s", exc)
             return 0
+        incoming = RouteStore(
+            categories=salvage(None, raw, "categories", RouteCategory),
+            routes=salvage(None, raw, "routes", SavedRoute),
+        )
 
         existing_cat_ids = {c.id for c in self.store.categories}
+        new_categories = 0
         for cat in incoming.categories:
             if cat.id and cat.id not in existing_cat_ids:
                 self.store.categories.append(cat)
                 existing_cat_ids.add(cat.id)
+                new_categories += 1
 
         existing_route_ids = {r.id for r in self.store.routes}
         imported = 0
@@ -334,7 +341,7 @@ class RouteManager:
             existing_route_ids.add(r.id)
             imported += 1
 
-        if imported:
+        if imported or new_categories:
             self._save()
         logger.info("Imported %d routes", imported)
         return imported

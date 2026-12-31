@@ -44,6 +44,12 @@ const KEY_MAP: Record<string, keyof KeyState> = {
   arrowright: 'right',
 }
 
+// Typing in a field must not steer.
+function isTyping(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null
+  return !!el?.closest && !!el.closest('input, textarea, select, [contenteditable="true"]')
+}
+
 export function useJoystick(
   sendWsMessage: (type: string, data: any) => void,
   active: boolean,
@@ -82,7 +88,7 @@ export function useJoystick(
       if (!activeRef.current) return
 
       const mapped = KEY_MAP[e.key.toLowerCase()]
-      if (!mapped) return
+      if (!mapped || isTyping(e.target) || e.ctrlKey || e.metaKey || e.altKey) return
 
       e.preventDefault()
 
@@ -100,18 +106,28 @@ export function useJoystick(
       const mapped = KEY_MAP[e.key.toLowerCase()]
       if (!mapped) return
 
-      e.preventDefault()
-
       const keys = keysRef.current
+      if (!keys[mapped]) return
+      e.preventDefault()
       keys[mapped] = false
       const { direction: dir, intensity: int } = keysToDirection(keys)
       emitState(dir, int)
     }
 
+    // The keyup goes to another window when the user switches away.
+    const releaseAll = () => {
+      const keys = keysRef.current
+      if (!keys.up && !keys.down && !keys.left && !keys.right) return
+      keysRef.current = { up: false, down: false, left: false, right: false }
+      emitState(0, 0)
+    }
+
+    window.addEventListener('blur', releaseAll)
     window.addEventListener('keydown', handleKeyDown)
     window.addEventListener('keyup', handleKeyUp)
 
     return () => {
+      window.removeEventListener('blur', releaseAll)
       window.removeEventListener('keydown', handleKeyDown)
       window.removeEventListener('keyup', handleKeyUp)
     }

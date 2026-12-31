@@ -1872,6 +1872,24 @@ textarea:focus {
 }
 
 /* ---------- Action Buttons ---------- */
+.device-activity { margin-bottom: 8px; }
+.device-activity-toggle { width: 100%; padding: 6px 8px; font-size: 12px; }
+.device-activity-list { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+.device-activity-note { font-size: 11px; opacity: 0.6; padding: 2px 4px; }
+.device-activity-card {
+  padding: 8px 10px; border-radius: 9px;
+  background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.08);
+}
+.device-activity-name { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; font-size: 12px; font-weight: 600; }
+.device-activity-name span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.device-activity-name small { font-size: 10px; font-weight: 600; opacity: 0.6; }
+.device-activity-card dl { display: grid; grid-template-columns: auto 1fr; gap: 3px 8px; margin: 6px 0 0; font-size: 11px; }
+.device-activity-card dt { opacity: 0.55; }
+.device-activity-card dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+.device-activity-error { margin-top: 5px; font-size: 11px; color: #ffb27a; }
+
+.bm-cluster-row:hover { background: rgba(255, 255, 255, 0.08); }
+
 .action-btn {
   display: inline-flex;
   align-items: center;

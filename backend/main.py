@@ -18,15 +18,20 @@ if __name__ == "__main__":
 import uvicorn
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
-from config import API_HOST, API_PORT, SETTINGS_FILE, DEFAULT_LOCATION
+from config import API_HOST, API_PORT, APP_VERSION, SETTINGS_FILE, DEFAULT_LOCATION
 from core.device_manager import DeviceManager
 from services.cooldown import CooldownTimer
 from services.bookmarks import BookmarkManager
 from services.route_store import RouteManager
 from services.coord_format import CoordinateFormatter
 from services.reconnect import ReconnectManager
+from services.access import DEV_ORIGINS, AccessGuard, load_desktop_token
 from services.pipi_mushroom import PipiMushroomClient
+from services.json_safe import StorageError
+from services.redact import RedactingFormatter
+from services.tasks import spawn
 
 # Configure logging — console + rotating file in ~/.locwarp/logs/
 _log_fmt = "%(asctime)s [%(name)s] %(levelname)s: %(message)s"
@@ -39,12 +44,16 @@ try:
         backupCount=3,
         encoding="utf-8",
     )
-    _file_handler.setFormatter(logging.Formatter(_log_fmt))
     _file_handler.setLevel(logging.INFO)
     _handlers = [logging.StreamHandler(), _file_handler]
 except Exception:
     _handlers = [logging.StreamHandler()]
-logging.basicConfig(level=logging.INFO, format=_log_fmt, handlers=_handlers, force=True)
+for _h in _handlers:
+    _h.setFormatter(RedactingFormatter(_log_fmt))
+logging.basicConfig(level=logging.INFO, handlers=_handlers, force=True)
+# These log every request URL, with coordinates, search text and API keys.
+for _name in ("httpx", "httpcore"):
+    logging.getLogger(_name).setLevel(logging.WARNING)
 logger = logging.getLogger("locwarp")
 
 
@@ -88,6 +97,11 @@ class AppState:
         self._pipi_cookie: str = ""
         self._pipi_cookie_source: str | None = None  # "manual" | "extension"
         self._pipi_cookie_updated_at: int | None = None  # epoch ms
+        # Set when the user clears the login. The Chrome extension would
+        # otherwise push the cookie right back within a minute.
+        self._pipi_sync_paused: bool = False
+        # The running uvicorn server, for /api/system/shutdown.
+        self.server = None
         self.pipi_client = PipiMushroomClient(on_cookie_renewed=self._on_pipi_cookie_renewed)
         self._load_settings()
 
@@ -100,6 +114,7 @@ class AppState:
 
     def _load_settings(self):
         from services.json_safe import safe_load_json
+        from services.secret_store import unprotect
         data = safe_load_json(SETTINGS_FILE)
         if not isinstance(data, dict):
             return
@@ -122,15 +137,17 @@ class AppState:
                 self._geocode_provider = gp
             gk = data.get("google_geocode_key")
             if isinstance(gk, str):
-                self._google_geocode_key = gk
+                self._google_geocode_key = unprotect(gk) or ""
             ak = data.get("arcgis_geocode_key")
             if isinstance(ak, str):
-                self._arcgis_geocode_key = ak
+                self._arcgis_geocode_key = unprotect(ak) or ""
             ka = data.get("wifi_keepalive_enabled")
             if isinstance(ka, bool):
                 self._wifi_keepalive_enabled = ka
+            self._pipi_sync_paused = data.get("pipi_sync_paused") is True
             pc = data.get("pipi_cookie")
-            if isinstance(pc, str) and pc:
+            pc = unprotect(pc) if isinstance(pc, str) else None
+            if pc:
                 self._pipi_cookie = pc
                 self.pipi_client.set_cookie(pc)
                 src = data.get("pipi_cookie_source")
@@ -142,18 +159,20 @@ class AppState:
 
     def save_settings(self):
         from services.json_safe import safe_write_json
+        from services.secret_store import protect
         data = {
             "last_position": self._last_position,
             "coord_format": self.coord_formatter.format.value,
             "initial_map_position": self._initial_map_position,
             "bookmark_expanded_categories": self._bookmark_expanded_categories,
             "geocode_provider": self._geocode_provider,
-            "google_geocode_key": self._google_geocode_key,
-            "arcgis_geocode_key": self._arcgis_geocode_key,
+            "google_geocode_key": protect(self._google_geocode_key),
+            "arcgis_geocode_key": protect(self._arcgis_geocode_key),
             "wifi_keepalive_enabled": self._wifi_keepalive_enabled,
-            "pipi_cookie": self._pipi_cookie,
+            "pipi_cookie": protect(self._pipi_cookie),
             "pipi_cookie_source": self._pipi_cookie_source,
             "pipi_cookie_updated_at": self._pipi_cookie_updated_at,
+            "pipi_sync_paused": self._pipi_sync_paused,
         }
         safe_write_json(SETTINGS_FILE, data)
 
@@ -212,6 +231,8 @@ class AppState:
         from api.websocket import broadcast
 
         loc_service = await self.device_manager.get_location_service(udid)
+        if udid in self.simulation_engines:
+            return  # another request built it while we waited
 
         async def event_callback(event_type: str, data: dict):
             # Always tag emissions with udid so the frontend can route per-device.
@@ -282,6 +303,7 @@ async def _auto_sync_new_device_to_primary(new_udid: str) -> None:
 
     # 1) Teleport the new device to match the primary's current virtual
     #    position (keeps the 'one marker' invariant in dual mode).
+    epoch = new_eng._command_epoch + 1  # the number teleport() takes
     try:
         await new_eng.teleport(pos.lat, pos.lng)
         logger.info("Auto-sync: %s teleported to primary %s position (%.6f, %.6f)",
@@ -303,54 +325,54 @@ async def _auto_sync_new_device_to_primary(new_udid: str) -> None:
     #    show up on Google Maps as the rejoining phone going back to the
     #    route's beginning. Following primary's positions instead keeps
     #    both iPhones perfectly in sync.
-    from models.schemas import SimulationState
-    dynamic = {
-        SimulationState.NAVIGATING,
-        SimulationState.LOOPING,
-        SimulationState.MULTI_STOP,
-        SimulationState.RANDOM_WALK,
-        SimulationState.FLOWER,
-    }
-    if primary_eng.state not in dynamic:
+    if not primary_eng.busy:
+        return
+    if new_eng._command_epoch != epoch:
+        logger.info("Auto-sync: %s got a command of its own meanwhile, not following", new_udid)
         return
 
     logger.info("Auto-sync: attaching %s as position-follower of primary %s", new_udid, primary_udid)
-    asyncio.create_task(_follow_primary_positions(new_udid, primary_udid))
+    _start_following(new_udid, primary_udid)
+
+
+def _start_following(follower_udid: str, primary_udid: str) -> None:
+    """Make one device mirror another. The task lives on the follower's
+    engine: any command aimed at that device cancels it, so a restore or a
+    stop is not undone by the next mirrored position."""
+    eng = app_state.simulation_engines.get(follower_udid)
+    if eng is None:
+        return
+    if eng.follow_task is not None:
+        eng.follow_task.cancel()
+    eng.follow_task = asyncio.create_task(_follow_primary_positions(follower_udid, primary_udid))
 
 
 async def _follow_primary_positions(follower_udid: str, primary_udid: str) -> None:
-    """Mirror the primary engine's current_position onto the follower
-    device. Runs until the primary changes, the follower disconnects,
-    the follower starts its own simulation (which sets _stop_event via
-    _ensure_stopped), or the primary engine is gone."""
-    import asyncio
-    poll_interval = 0.5  # 500ms — primary's own updates run ~1 Hz, so this oversamples slightly without thrashing
-    last_pushed_lat: float | None = None
-    last_pushed_lng: float | None = None
+    """Mirror the primary engine's held position onto the follower device,
+    until the primary changes or either engine goes away. Commands to the
+    follower cancel the task (see _start_following)."""
+    poll_interval = 0.5  # 500ms: the primary's own updates run ~1 Hz
+    follower_eng = app_state.simulation_engines.get(follower_udid)
+    last_pushed = None
     while True:
-        # Tear down conditions
         if app_state._primary_udid != primary_udid:
             logger.info("Follower %s: primary changed (%s → %s), stopping follow",
                         follower_udid, primary_udid, app_state._primary_udid)
             return
-        follower_eng = app_state.simulation_engines.get(follower_udid)
-        if follower_eng is None:
+        if follower_eng is None or app_state.simulation_engines.get(follower_udid) is not follower_eng:
             logger.info("Follower %s: engine gone, stopping follow", follower_udid)
-            return
-        if follower_eng._stop_event.is_set():
-            logger.info("Follower %s: stop_event set (own sim started or stop pressed), stopping follow",
-                        follower_udid)
             return
         primary_eng = app_state.simulation_engines.get(primary_udid)
         if primary_eng is None:
             logger.info("Follower %s: primary engine gone, stopping follow", follower_udid)
             return
 
-        pos = primary_eng.current_position
-        if pos is not None and (pos.lat != last_pushed_lat or pos.lng != last_pushed_lng):
+        # None once the primary is back on its real GPS: nothing to mirror.
+        pos = primary_eng.held_position
+        if pos is not None and (pos.lat, pos.lng) != last_pushed:
             try:
                 await follower_eng._set_position(pos.lat, pos.lng)
-                last_pushed_lat, last_pushed_lng = pos.lat, pos.lng
+                last_pushed = (pos.lat, pos.lng)
             except Exception:
                 logger.debug("Follower %s: _set_position failed", follower_udid, exc_info=True)
         await asyncio.sleep(poll_interval)
@@ -409,6 +431,9 @@ async def _usbmux_presence_watchdog():
                 if getattr(conn, "connection_type", "USB") == "USB":
                     connected_original[udid.lower()] = udid
             connected = set(connected_original.keys())
+            # Every connected device, WiFi included: a phone that is on WiFi
+            # and also plugged in must not look new on every tick.
+            connected_any = {udid.lower() for udid in dm._connections}
 
             try:
                 raw = await list_devices()
@@ -468,25 +493,7 @@ async def _usbmux_presence_watchdog():
                     old_eng = app_state.simulation_engines.get(udid)
                     if old_eng is not None:
                         try:
-                            # Mark DISCONNECTED before cancelling the active
-                            # task. Otherwise _run_handler's finally block sees
-                            # a non-IDLE state and forces it to IDLE, emitting
-                            # state_change=idle. In dual-device mode, if the
-                            # primary is the one being unplugged, that idle
-                            # event slips through the frontend filter (primary
-                            # match) and wipes the global routePath / dest so
-                            # the surviving device's polyline disappears.
-                            from models.schemas import SimulationState as _SS
-                            old_eng.state = _SS.DISCONNECTED
-                            try:
-                                await old_eng._emit("state_change", {"state": old_eng.state.value})
-                            except Exception:
-                                logger.debug("watchdog: disconnected state_change emit failed", exc_info=True)
-                            old_eng._stop_event.set()
-                            old_eng._pause_event.set()  # unstick anyone awaiting pause_event
-                            active = getattr(old_eng, "_active_task", None)
-                            if active is not None and not active.done():
-                                active.cancel()
+                            await old_eng.abandon()
                         except Exception:
                             logger.debug("watchdog: failed to stop old engine %s", udid, exc_info=True)
                     try:
@@ -513,27 +520,17 @@ async def _usbmux_presence_watchdog():
                 if leader_lost and new_leader and handoff_snapshot:
                     new_leader_eng = app_state.simulation_engines.get(new_leader)
                     if new_leader_eng is not None:
-                        # The new leader was a follower of the old leader
-                        # and was constantly being teleported by that
-                        # follower task. _set_position never sets
-                        # _stop_event, so we don't need to clear it
-                        # before resume_from_snapshot — but we DO need to
-                        # ensure the snapshot's teleport-to-current-pos
-                        # is the last thing the old follower task can do
-                        # before it sees the primary swap and exits.
                         logger.info(
                             "watchdog: promoting %s to leader, resuming sim from snapshot",
                             new_leader,
                         )
-                        asyncio.create_task(new_leader_eng.resume_from_snapshot(handoff_snapshot))
+                        # Also ends the new leader's own following.
+                        spawn(new_leader_eng.resume_from_snapshot(handoff_snapshot))
                         # Re-attach any remaining devices (besides the
                         # new leader) as followers of the new leader.
-                        for other_udid in app_state.simulation_engines.keys():
-                            if other_udid == new_leader:
-                                continue
-                            asyncio.create_task(
-                                _follow_primary_positions(other_udid, new_leader)
-                            )
+                        for other_udid in list(app_state.simulation_engines):
+                            if other_udid != new_leader:
+                                _start_following(other_udid, new_leader)
 
                 try:
                     await broadcast("device_disconnected", {
@@ -554,21 +551,21 @@ async def _usbmux_presence_watchdog():
             # device cap. The user environment is assumed to only ever have
             # their own iPhones plugged in.
             from api.device import MAX_DEVICES
-            new_udids_lc = present_usb - connected
-            if not new_udids_lc or len(connected) >= MAX_DEVICES:
+            # Reset backoff for any UDID that just disappeared from usbmux:
+            # the next time it shows up (re-plug) we want to try immediately,
+            # not at the previous slot's accumulated cooldown.
+            present_serials = set(present_usb_original.values())
+            for u in [u for u in last_reconnect_attempt if u not in present_serials]:
+                reconnect_failure_count.pop(u, None)
+                last_reconnect_attempt.pop(u, None)
+
+            new_udids_lc = present_usb - connected_any
+            if not new_udids_lc or len(dm._connections) >= MAX_DEVICES:
                 continue
             # Map back to the original-case serials from list_devices so
             # downstream dm.connect() sees the format pymobiledevice3
             # itself expects.
             new_udids = [present_usb_original[lc] for lc in new_udids_lc]
-
-            # Reset backoff for any UDID that just disappeared from usbmux —
-            # the next time it shows up (re-plug) we want to try immediately,
-            # not at the previous slot's accumulated cooldown.
-            stale = [u for u in reconnect_failure_count if u not in present_usb_original]
-            for u in stale:
-                reconnect_failure_count.pop(u, None)
-                last_reconnect_attempt.pop(u, None)
 
             now = time.monotonic()
             for udid in new_udids:
@@ -807,14 +804,22 @@ async def lifespan(application: FastAPI):
 
 # ── FastAPI app ───────────────────────────────────────────
 
-app = FastAPI(title="LocWarp", version="0.1.0", description="iOS Virtual Location Simulator", lifespan=lifespan)
+_docs = {} if not getattr(sys, "frozen", False) else {
+    "docs_url": None, "redoc_url": None, "openapi_url": None,
+}
+app = FastAPI(title="LocWarp", version=APP_VERSION, description="iOS Virtual Location Simulator",
+              lifespan=lifespan, **_docs)
 
+app.add_middleware(AccessGuard, token=load_desktop_token())
+# Added last, so it runs first and answers preflights, which cannot carry
+# the desktop token. "null" is the packaged UI (file://); that origin alone
+# grants nothing, AccessGuard still wants the token.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=["null", *DEV_ORIGINS],
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition"],
 )
 
 # Register routers
@@ -844,24 +849,62 @@ app.include_router(phone_router)
 app.include_router(pipi_router)
 
 
+@app.exception_handler(StorageError)
+async def _storage_error(_request, exc: StorageError):
+    logger.error("Saving failed: %s", exc)
+    return JSONResponse(status_code=500, content={"detail": {
+        "code": "save_failed",
+        "message": "變更沒有存進硬碟,請確認磁碟空間與 .locwarp 資料夾的權限",
+    }})
+
+
 @app.get("/")
 async def root():
     return {
         "name": "LocWarp",
-        "version": "0.1.0",
+        "version": APP_VERSION,
         "status": "running",
         "initial_position": app_state.get_initial_position(),
     }
 
 
 
+def _end_stale_backend() -> None:
+    """Free the port from a backend left behind by a crashed LocWarp. It
+    holds another launch's token, so the UI could not talk to it. Only a
+    process running this very exe is ended; Electron allows one LocWarp at a
+    time, so it cannot belong to another window."""
+    if not getattr(sys, "frozen", False):
+        return
+    import os
+    import psutil
+    own = os.path.normcase(os.path.abspath(sys.executable))
+    try:
+        pids = {c.pid for c in psutil.net_connections("tcp")
+                if c.status == psutil.CONN_LISTEN and c.laddr and c.laddr.port == API_PORT and c.pid}
+    except Exception:
+        logger.warning("Could not check who is using port %d", API_PORT, exc_info=True)
+        return
+    for pid in pids - {os.getpid()}:
+        try:
+            proc = psutil.Process(pid)
+            if os.path.normcase(proc.exe()) != own:
+                logger.error("Port %d is used by another program: %s", API_PORT, proc.name())
+                continue
+            logger.warning("Ending a leftover LocWarp backend (pid %d)", pid)
+            proc.kill()
+            proc.wait(5)
+        except psutil.Error:
+            logger.warning("Could not end the leftover backend (pid %d)", pid, exc_info=True)
+
+
 if __name__ == "__main__":
-    # v0.2.59: enable uvicorn access logging so we can see which HTTP
-    # endpoints the frontend is hitting (needed to debug the "WiFi tunnel
-    # drops on USB unplug" report — we need to confirm whether the UI is
-    # POSTing /wifi/tunnel/stop or something else is triggering the
-    # cleanup).
-    uvicorn_access = logging.getLogger("uvicorn.access")
-    uvicorn_access.setLevel(logging.INFO)
-    uvicorn_access.propagate = True  # route through our basicConfig handlers
-    uvicorn.run("main:app", host=API_HOST, port=API_PORT, reload=False, access_log=True)
+    _end_stale_backend()
+    # log_config=None: uvicorn's lines, access log included, go through the
+    # handlers above and therefore through the credential filter.
+    app_state.server = uvicorn.Server(uvicorn.Config(
+        app, host=API_HOST, port=API_PORT, access_log=True, log_config=None,
+        # The UI's WebSocket never closes by itself.
+        timeout_graceful_shutdown=2,
+    ))
+    app_state.server.run()

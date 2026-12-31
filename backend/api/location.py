@@ -2,6 +2,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from services.location_service import DeviceLostError
+from services.tasks import spawn
 
 from models.schemas import (
     MovementMode,
@@ -13,6 +14,7 @@ from models.schemas import (
     RandomWalkRequest,
     JoystickStartRequest,
     GoldDittoCycleRequest,
+    SimulationState,
     SimulationStatus,
     Coordinate,
     CooldownSettings,
@@ -71,9 +73,12 @@ async def _engine(udid: str | None = None):
     _log.info("simulation_engine missing; attempt 1 (rebuild) for %s", target_udid)
     try:
         await app_state.create_engine_for_device(target_udid)
-        if app_state.simulation_engine is not None:
+        # This device's engine, never the primary's: in group mode the
+        # command would otherwise move a different phone.
+        eng = app_state.get_engine(target_udid)
+        if eng is not None:
             _log.info("Engine rebuild succeeded on attempt 1")
-            return app_state.simulation_engine
+            return eng
     except Exception:
         _log.exception("Engine rebuild (attempt 1) failed for %s", target_udid)
 
@@ -86,9 +91,10 @@ async def _engine(udid: str | None = None):
             _log.warning("disconnect during hard reset failed; proceeding", exc_info=True)
         await dm.connect(target_udid)
         await app_state.create_engine_for_device(target_udid)
-        if app_state.simulation_engine is not None:
+        eng = app_state.get_engine(target_udid)
+        if eng is not None:
             _log.info("Engine rebuild succeeded on attempt 2")
-            return app_state.simulation_engine
+            return eng
     except Exception:
         _log.exception("Engine rebuild (attempt 2, hard reset) failed for %s", target_udid)
 
@@ -99,6 +105,13 @@ async def _engine(udid: str | None = None):
             "message": "裝置連線已失效,請嘗試重新插拔 USB 或重新啟動 LocWarp(詳見 ~/.locwarp/logs/backend.log)",
         },
     )
+
+
+def _existing_engine(udid: str | None):
+    """The engine for *udid* (or the primary one), or None. For calls that
+    make no sense without a device and must not start connecting to one."""
+    from main import app_state
+    return app_state.get_engine(udid)
 
 
 _DEVICE_LOST_REASON_MESSAGES: dict[str, str] = {
@@ -203,11 +216,7 @@ async def _handle_device_lost(exc: Exception, udid: str | None = None) -> "HTTPE
         old_eng = app_state.simulation_engines.get(u)
         if old_eng is not None:
             try:
-                old_eng._stop_event.set()
-                old_eng._pause_event.set()
-                active = getattr(old_eng, "_active_task", None)
-                if active is not None and not active.done():
-                    active.cancel()
+                await old_eng.abandon()
             except Exception:
                 _log.debug("device_lost: failed to stop old engine %s", u, exc_info=True)
         try:
@@ -271,7 +280,7 @@ async def apply_speed(req: ApplySpeedRequest):
     with the new speed; already-completed progress is kept."""
     import random
     from config import resolve_speed_profile
-    engine = await _engine(getattr(req, "udid", None) if 'req' in dir() else None)
+    engine = await _engine(req.udid)
     profile = resolve_speed_profile(
         req.mode.value,
         speed_kmh=req.speed_kmh,
@@ -291,7 +300,7 @@ async def apply_speed(req: ApplySpeedRequest):
 
 @router.post("/teleport")
 async def teleport(req: TeleportRequest):
-    engine = await _engine(getattr(req, "udid", None) if 'req' in dir() else None)
+    engine = await _engine(req.udid)
     cooldown = _cooldown()
 
     # Group mode (2+ engines): bypass cooldown entirely. The UI also locks the
@@ -349,35 +358,11 @@ async def teleport(req: TeleportRequest):
     return {"status": "ok", "lat": req.lat, "lng": req.lng}
 
 
-# Module-level background task set to keep strong references to fire-and-forget
-# tasks. Without this, asyncio only keeps weak refs and Python can GC a task
-# mid-execution (documented asyncio footgun). Tasks self-remove on completion.
-_bg_tasks: set = set()
-
-
-def _spawn(coro):
-    import asyncio
-    task = asyncio.create_task(coro)
-    _bg_tasks.add(task)
-
-    def _on_done(t):
-        _bg_tasks.discard(t)
-        exc = t.exception()
-        if exc is not None:
-            import logging as _logging
-            _logging.getLogger("locwarp").exception(
-                "background task crashed: %s", exc, exc_info=exc
-            )
-
-    task.add_done_callback(_on_done)
-    return task
-
-
 @router.post("/navigate")
 async def navigate(req: NavigateRequest):
-    engine = await _engine(getattr(req, "udid", None) if 'req' in dir() else None)
+    engine = await _engine(req.udid)
     engine._sync_seed = req.seed
-    _spawn(engine.navigate(
+    spawn(engine.navigate(
         Coordinate(lat=req.lat, lng=req.lng), req.mode,
         speed_kmh=req.speed_kmh,
         speed_min_kmh=req.speed_min_kmh, speed_max_kmh=req.speed_max_kmh,
@@ -389,9 +374,9 @@ async def navigate(req: NavigateRequest):
 
 @router.post("/loop")
 async def loop(req: LoopRequest):
-    engine = await _engine(getattr(req, "udid", None) if 'req' in dir() else None)
+    engine = await _engine(req.udid)
     engine._sync_seed = req.seed
-    _spawn(engine.start_loop(
+    spawn(engine.start_loop(
         req.waypoints, req.mode,
         speed_kmh=req.speed_kmh,
         speed_min_kmh=req.speed_min_kmh, speed_max_kmh=req.speed_max_kmh,
@@ -406,9 +391,9 @@ async def loop(req: LoopRequest):
 
 @router.post("/multistop")
 async def multi_stop(req: MultiStopRequest):
-    engine = await _engine(getattr(req, "udid", None) if 'req' in dir() else None)
+    engine = await _engine(req.udid)
     engine._sync_seed = req.seed
-    _spawn(engine.multi_stop(
+    spawn(engine.multi_stop(
         req.waypoints, req.mode, req.stop_duration, req.loop,
         speed_kmh=req.speed_kmh,
         speed_min_kmh=req.speed_min_kmh, speed_max_kmh=req.speed_max_kmh,
@@ -422,9 +407,9 @@ async def multi_stop(req: MultiStopRequest):
 
 @router.post("/flower")
 async def flower(req: FlowerRequest):
-    engine = await _engine(getattr(req, "udid", None) if 'req' in dir() else None)
+    engine = await _engine(req.udid)
     engine._sync_seed = req.seed
-    _spawn(engine.flower(
+    spawn(engine.flower(
         req.waypoints, req.mode,
         radius_m=req.radius_m, segments=req.segments,
         circles=req.circles, rounds=req.rounds,
@@ -460,8 +445,8 @@ async def insert_waypoint(req: InsertWaypointRequest):
 
 @router.post("/randomwalk")
 async def random_walk(req: RandomWalkRequest):
-    engine = await _engine(getattr(req, "udid", None) if 'req' in dir() else None)
-    _spawn(engine.random_walk(
+    engine = await _engine(req.udid)
+    spawn(engine.random_walk(
         req.center, req.radius_m, req.mode,
         speed_kmh=req.speed_kmh,
         speed_min_kmh=req.speed_min_kmh, speed_max_kmh=req.speed_max_kmh,
@@ -478,9 +463,18 @@ async def random_walk(req: RandomWalkRequest):
 
 @router.post("/joystick/start")
 async def joystick_start(req: JoystickStartRequest):
-    engine = await _engine(getattr(req, "udid", None) if 'req' in dir() else None)
+    import random
+    from config import resolve_speed_profile
+    engine = await _engine(req.udid)
+    profile = resolve_speed_profile(
+        req.mode.value,
+        speed_kmh=req.speed_kmh,
+        speed_min_kmh=req.speed_min_kmh,
+        speed_max_kmh=req.speed_max_kmh,
+        rng=random.Random(req.seed) if req.seed is not None else None,
+    )
     try:
-        await engine.joystick_start(req.mode)
+        await engine.joystick_start(req.mode, profile)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
     return {"status": "started", "mode": req.mode}
@@ -488,22 +482,25 @@ async def joystick_start(req: JoystickStartRequest):
 
 @router.post("/joystick/stop")
 async def joystick_stop(udid: str | None = None):
-    engine = await _engine(udid)
-    await engine.joystick_stop()
+    engine = _existing_engine(udid)
+    if engine is not None:
+        await engine.joystick_stop()
     return {"status": "stopped"}
 
 
 @router.post("/pause")
 async def pause(udid: str | None = None):
-    engine = await _engine(udid)
-    await engine.pause()
+    engine = _existing_engine(udid)
+    if engine is not None:
+        await engine.pause()
     return {"status": "paused"}
 
 
 @router.post("/resume")
 async def resume(udid: str | None = None):
-    engine = await _engine(udid)
-    await engine.resume()
+    engine = _existing_engine(udid)
+    if engine is not None:
+        await engine.resume()
     return {"status": "resumed"}
 
 
@@ -547,6 +544,13 @@ async def restore(udid: str | None = None):
         await _try_with_recovery_retry(action_udid, _do_restore)
     except DeviceLostError as e:
         raise (await _handle_device_lost(e, action_udid))
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail={
+            "code": "restore_failed",
+            "message": f"還原真實位置失敗,裝置可能仍停在模擬位置:{e}",
+        })
     return {"status": "restored"}
 
 
@@ -555,8 +559,9 @@ async def stop_movement(udid: str | None = None):
     """Stop active movement without clearing the simulated location.
     Keeps the device at its last reported position instead of restoring
     real GPS. restore() is a separate endpoint for that."""
-    engine = await _engine(udid)
-    await engine.stop()
+    engine = _existing_engine(udid)
+    if engine is not None:
+        await engine.stop()
     return {"status": "stopped"}
 
 
@@ -564,8 +569,7 @@ async def stop_movement(udid: str | None = None):
 async def stop_simulation(udid: str | None = None):
     """Legacy endpoint: stop + restore. Kept for backwards compatibility,
     prefer /stop (movement only) or /restore (clear location)."""
-    engine = await _engine(udid)
-    await engine.restore()
+    await restore(udid)
     return {"status": "stopped"}
 
 
@@ -588,12 +592,40 @@ async def debug_info():
 
 @router.get("/status", response_model=SimulationStatus)
 async def get_status(udid: str | None = None):
-    engine = await _engine(udid)
-    status = engine.get_status()
+    # Read only: asking for the status must not start connecting a device.
+    engine = _existing_engine(udid)
+    status = (
+        engine.get_status() if engine is not None
+        else SimulationStatus(state=SimulationState.DISCONNECTED)
+    )
     cooldown = _cooldown()
     cs = cooldown.get_status()
     status.cooldown_remaining = cs["remaining_seconds"]
     return status
+
+
+@router.get("/devices")
+async def devices_status():
+    """Per-device state for the status panel: when a location last reached
+    each device and whether its last restore was accepted."""
+    import time
+    from main import app_state
+    out = []
+    for udid, conn in list(app_state.device_manager._connections.items()):
+        eng = app_state.simulation_engines.get(udid)
+        out.append({
+            "udid": udid,
+            "connection_type": getattr(conn, "connection_type", "USB"),
+            "ios_version": getattr(conn, "ios_version", ""),
+            "is_primary": udid == app_state._primary_udid,
+            "following": bool(eng and eng.follow_task and not eng.follow_task.done()),
+            "state": eng.state.value if eng else "disconnected",
+            "holding": bool(eng and eng.held_position),
+            "last_write_at": eng.last_write_at if eng else None,
+            "last_write_error": eng.last_write_error if eng else None,
+            "restore_status": eng.restore_status if eng else None,
+        })
+    return {"now": time.time(), "devices": out}
 
 
 # ── Cooldown ──────────────────────────────────────────────

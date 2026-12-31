@@ -689,7 +689,7 @@
       walk: '走路', bike: '腳踏車', drive: '開車', custom_speed: '自訂速度 (km/h),留空使用上方選項',
       speed_title: '調整速度', pause: '暫停', resume: '繼續',
       sent_teleport: '已瞬移', sent_navigate: '已開始導航', sent_navigate_kmh: '已開始導航 ({kmh} km/h)',
-      sent_stop: '已停止', sent_restore: '已還原 GPS', sent_pause: '已暫停', sent_resume: '已繼續',
+      partial: '{failed}/{total} 台裝置沒有成功', sent_stop: '已停止', sent_restore: '已還原 GPS', sent_pause: '已暫停', sent_resume: '已繼續',
       sent_speed: '速度已改為 {kmh} km/h',
       failed: '失敗: {msg}', no_position: '還沒有虛擬位置,請先瞬移', no_position_recenter: '目前沒有虛擬位置',
       bad_coord: '讀不到有效座標', search_failed: '搜尋失敗: {msg}', no_results: '沒有結果',
@@ -709,7 +709,7 @@
       places: '地點', more: '更多', g_actions: '功能', clear: '清除',
       q_ph: '搜尋地址,或貼上座標',
       tab_bookmarks: '座標', tab_routes: '路線', tab_recent: '最近',
-      my_coords: '我的座標', addr_results: '地址搜尋結果', searching: '搜尋中...',
+      my_coords: '我的座標', addr_results: '地址搜尋結果', searching: '搜尋中...', search_now: '搜尋「{q}」', search_now_ds: '點這裡,或按鍵盤上的「搜尋」',
       go_coord: '前往 {c}', go_coord_ds: '認出座標,點一下選瞬移或導航',
       save_here: '存下目前位置', save_coord: '存成座標', saved_in: '已在座標清單 · {cat}',
       save_name: '名稱', save_cat: '分類', save: '儲存', sent_saved: '已存成座標 ({cat})',
@@ -750,7 +750,7 @@
       walk: 'Walk', bike: 'Bike', drive: 'Drive', custom_speed: 'Custom speed (km/h), leave blank to use the option above',
       speed_title: 'Change speed', pause: 'Pause', resume: 'Resume',
       sent_teleport: 'Teleported', sent_navigate: 'Navigation started', sent_navigate_kmh: 'Navigation started ({kmh} km/h)',
-      sent_stop: 'Stopped', sent_restore: 'GPS restored', sent_pause: 'Paused', sent_resume: 'Resumed',
+      partial: '{failed} of {total} devices failed', sent_stop: 'Stopped', sent_restore: 'GPS restored', sent_pause: 'Paused', sent_resume: 'Resumed',
       sent_speed: 'Speed set to {kmh} km/h',
       failed: 'Failed: {msg}', no_position: 'No virtual position yet, teleport first', no_position_recenter: 'No virtual position right now',
       bad_coord: 'Could not read a valid coordinate', search_failed: 'Search failed: {msg}', no_results: 'No results',
@@ -770,7 +770,7 @@
       places: 'Places', more: 'More', g_actions: 'ACTIONS', clear: 'Clear',
       q_ph: 'Search an address or paste coordinates',
       tab_bookmarks: 'Saved', tab_routes: 'Routes', tab_recent: 'Recent',
-      my_coords: 'MY COORDINATES', addr_results: 'ADDRESS RESULTS', searching: 'Searching...',
+      my_coords: 'MY COORDINATES', addr_results: 'ADDRESS RESULTS', searching: 'Searching...', search_now: 'Search "{q}"', search_now_ds: 'Tap here, or press Search on the keyboard',
       go_coord: 'Go to {c}', go_coord_ds: 'Coordinates recognized, tap to teleport or navigate',
       save_here: 'Save current position', save_coord: 'Save as coordinate', saved_in: 'Already saved · {cat}',
       save_name: 'Name', save_cat: 'Category', save: 'Save', sent_saved: 'Saved to {cat}',
@@ -926,6 +926,8 @@
     if (toastTimer) clearTimeout(toastTimer);
     toastTimer = setTimeout(() => el.classList.remove('show'), 2600);
   }
+  // Several devices: say so when only some of them did it.
+  const done = (r, msg) => (r && r.failed ? toast(msg + ' · ' + t('partial', r), 'err') : toast(msg));
   const fail = (e) => toast(t('failed', { msg: e.message }), 'err');
 
   // ── API ───────────────────────────────────────────────────
@@ -962,7 +964,7 @@
   const ESRI = 'https://server.arcgisonline.com/ArcGIS/rest/services/';
   const OFM_ATTR = '&copy; OpenFreeMap &copy; OpenMapTiles &copy; OpenStreetMap';
   const LAYERS = [
-    { key: 'osm', zh: 'OSM', en: 'OSM', url: 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', sub: 'abc', z: 19, attr: '&copy; OpenStreetMap' },
+    { key: 'osm', zh: 'OSM', en: 'OSM', url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png', z: 19, attr: '&copy; OpenStreetMap' },
     { key: 'google', zh: 'Google 圖磚 (測試)', en: 'Google Tiles (Beta)', url: 'https://mt{s}.google.com/vt/lyrs=m&x={x}&y={y}&z={z}', sub: '0123', z: 20, attr: 'Map data &copy; Google' },
     { key: 'esri_street', zh: 'ESRI 街道', en: 'ESRI Street Map', url: ESRI + 'World_Street_Map/MapServer/tile/{z}/{y}/{x}', z: 19, attr: 'Tiles &copy; Esri' },
     { key: 'esri', zh: 'ESRI 衛星', en: 'ESRI Satellite', url: ESRI + 'World_Imagery/MapServer/tile/{z}/{y}/{x}', z: 19, attr: 'Tiles &copy; Esri' },
@@ -1468,8 +1470,8 @@
     buttons.forEach((b) => { b.disabled = true; });
     try {
       if (kind === 'teleport') {
-        await api('/api/phone/teleport', { method: 'POST', body: { lat: place.lat, lng: place.lng, name: place.name || null } });
-        toast(t('sent_teleport'));
+        const r = await api('/api/phone/teleport', { method: 'POST', body: { lat: place.lat, lng: place.lng, name: place.name || null } });
+        done(r, t('sent_teleport'));
       } else if (kind === 'navigate') {
         // Custom km/h takes precedence; an empty box falls back to the
         // selected mode's preset.
@@ -1500,15 +1502,14 @@
         ls('locwarp.phone.rw', String(body.radius_m));
         toast(t('sent_randomwalk'));
       } else if (kind === 'stop') {
-        await api('/api/phone/stop', { method: 'POST' });
-        toast(t('sent_stop'));
+        done(await api('/api/phone/stop', { method: 'POST' }), t('sent_stop'));
       } else if (kind === 'restore') {
         // Capture the position first so later polls know to hide the
         // (now stale) green pin.
         if (lastStatus && lastStatus.current_position) restoredPos = Object.assign({}, lastStatus.current_position);
-        await api('/api/phone/restore', { method: 'POST' });
+        const r = await api('/api/phone/restore', { method: 'POST' });
         clearCurrentPin();
-        toast(t('sent_restore'));
+        done(r, t('sent_restore'));
       }
       hideSheet();
       pollStatus();
@@ -1754,7 +1755,11 @@
         hits.forEach((b) => frag.appendChild(bookmarkRow(b, cats)));
       }
       frag.appendChild(labelNode(t('addr_results')));
-      if (q.length < 2 || geoState === 'loading') frag.appendChild(emptyNode(t('searching')));
+      if (geoState === 'idle') {
+        if (q.length >= 2) {
+          frag.appendChild(placeRow('<span class="rc">' + ICON_SEARCH + '</span>', t('search_now', { q }), t('search_now_ds'), searchAddress));
+        }
+      } else if (geoState === 'loading') frag.appendChild(emptyNode(t('searching')));
       else if (geoState === 'error') frag.appendChild(emptyNode(t('search_failed', { msg: geoErr })));
       else if (!geoItems || geoItems.length === 0) frag.appendChild(emptyNode(t('no_results')));
       else geoItems.forEach((it) => {
@@ -1841,34 +1846,40 @@
     placesTab = b.getAttribute('data-tab'); placesCat = 'all';
     renderPlaces();
   });
-  let geoTimer = null, geoSeq = 0;
+  let geoSeq = 0;
+  // Looked up when asked for, not while typing: the free address services
+  // do not allow search-as-you-type.
   $('places-q').addEventListener('input', () => {
-    const q = placesQuery();
-    if (geoTimer) clearTimeout(geoTimer);
-    geoItems = null;
-    geoState = q.length >= 2 && !parseCoord(q) ? 'loading' : 'idle';
+    geoSeq++;
+    geoItems = null; geoState = 'idle';
     renderPlaces();
-    if (geoState !== 'loading') return;
-    geoTimer = setTimeout(async () => {
-      const seq = ++geoSeq;
-      try {
-        const items = await api('/api/phone/geocode?q=' + encodeURIComponent(q));
-        if (seq !== geoSeq) return;
-        geoItems = items || []; geoState = 'done';
-      } catch (e) {
-        if (seq !== geoSeq) return;
-        geoState = 'error'; geoErr = e.message;
-      }
-      if (openId === 'places' && placesQuery() === q) renderPlaces();
-    }, 400);
   });
+  async function searchAddress() {
+    const q = placesQuery();
+    if (q.length < 2) return;
+    const seq = ++geoSeq;
+    geoItems = null; geoState = 'loading';
+    renderPlaces();
+    try {
+      const items = await api('/api/phone/geocode?q=' + encodeURIComponent(q));
+      if (seq !== geoSeq) return;
+      geoItems = items || []; geoState = 'done';
+    } catch (e) {
+      if (seq !== geoSeq) return;
+      geoState = 'error'; geoErr = e.message;
+    }
+    if (openId === 'places') renderPlaces();
+  }
   $('places-q').addEventListener('keydown', (e) => {
-    if (e.key !== 'Enter') return;
+    if (e.key !== 'Enter' || e.isComposing) return;
+    $('places-q').blur();
     const c = parseCoord(placesQuery());
-    if (c) { $('places-q').blur(); offerPlace({ lat: c.lat, lng: c.lng, name: null }, backToPlaces); }
+    if (c) offerPlace({ lat: c.lat, lng: c.lng, name: null }, backToPlaces);
+    else searchAddress();
   });
   $('places-clear').addEventListener('click', () => {
     $('places-q').value = '';
+    geoSeq++;
     geoItems = null; geoState = 'idle';
     renderPlaces();
     $('places-q').focus();

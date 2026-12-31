@@ -55,6 +55,7 @@ export interface LibraryBookmarkProps {
   onImport?: (file: File) => Promise<void>;
   onBulkPaste?: () => void;
   exportUrl?: string;
+  onDownload: (url: string, fallbackName: string) => void;
 }
 
 export interface RouteCategory { id: string; name: string; color?: string; sort_order?: number }
@@ -87,6 +88,7 @@ export interface LibraryRouteProps {
   onCategoryReorder?: (orderedIds: string[]) => Promise<void> | void;
   onRouteReorder?: (categoryId: string, orderedRouteIds: string[]) => Promise<void> | void;
   routesExportAllUrl?: string;
+  onDownload: (url: string, fallbackName: string) => void;
   onRoutesImportAll?: (file: File) => Promise<void> | void;
 }
 
@@ -183,15 +185,6 @@ function pickFile(accept: string, cb: (f: File) => void): void {
   input.accept = accept;
   input.onchange = () => { const f = input.files?.[0]; if (f) cb(f); };
   input.click();
-}
-
-function download(url: string, filename?: string): void {
-  const a = document.createElement('a');
-  a.href = url;
-  if (filename) a.download = filename; else a.target = '_blank';
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
 }
 
 async function copyText(text: string): Promise<void> {
@@ -1224,7 +1217,7 @@ function useBookmarkAdapter(p: LibraryBookmarkProps): Adapter {
           />
         )),
       });
-      out.push({ kind: 'item', label: t('bm.export_gpx'), icon: 'down', onClick: () => download(bookmarkGpxExportUrl(it.id)) });
+      out.push({ kind: 'item', label: t('bm.export_gpx'), icon: 'down', onClick: () => p.onDownload(bookmarkGpxExportUrl(it.id), 'coordinate.gpx') });
       return out;
     },
     groupMenu: (g, ui) => {
@@ -1271,7 +1264,7 @@ function useBookmarkAdapter(p: LibraryBookmarkProps): Adapter {
       if (p.onShowOnMapChange) out.push({ kind: 'item', label: t('lib.show_pins'), checked: !!p.showOnMap, onClick: () => p.onShowOnMapChange!(!p.showOnMap) });
       if (p.onBookmarkPreview) out.push({ kind: 'item', label: t('lib.click_moves_gps'), checked: flyGps, hint: t('bm.fly_gps_tooltip'), onClick: () => setFlyRaw(flyGps ? '0' : '1') });
       if (out.length) out.push({ kind: 'sep' });
-      if (p.exportUrl) out.push({ kind: 'item', label: t('lib.export_all'), icon: 'down', hint: t('bm.export_tooltip'), onClick: () => download(p.exportUrl!, 'bookmarks.json') });
+      if (p.exportUrl) out.push({ kind: 'item', label: t('lib.export_all'), icon: 'down', hint: t('bm.export_tooltip'), onClick: () => p.onDownload(p.exportUrl!, 'bookmarks.json') });
       if (p.onCategoriesExportGpxZip && realGroups.length > 0) {
         out.push({
           kind: 'item', label: t('lib.export_gpx_zip'), icon: 'down',
@@ -1385,7 +1378,7 @@ function useRouteAdapter(p: LibraryRouteProps): Adapter {
         {
           kind: 'item', label: t('lib.export_all'), icon: 'down', disabled: p.routes.length === 0,
           hint: p.routes.length === 0 ? t('panel.routes_export_all_disabled') : t('panel.routes_export_all_tooltip'),
-          onClick: () => download(p.routesExportAllUrl!, 'routes.json'),
+          onClick: () => p.onDownload(p.routesExportAllUrl!, 'routes.json'),
         },
         { kind: 'sep' },
       ]

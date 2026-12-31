@@ -113,6 +113,7 @@ interface ControlPanelProps {
   onRouteGpxExport?: (id: string) => void;
   onRoutesImportAll?: (file: File) => Promise<void>;
   routesExportAllUrl?: string;
+  onDownload: (url: string, fallbackName: string) => void;
   onRouteCategoryAdd?: (name: string, color?: string) => Promise<void> | void;
   onRouteCategoryDelete?: (id: string) => Promise<void> | void;
   onRouteCategoryRename?: (id: string, name: string) => Promise<void> | void;
@@ -298,6 +299,7 @@ const ControlPanel: React.FC<ControlPanelProps> = ({
   onRouteGpxExport,
   onRoutesImportAll,
   routesExportAllUrl,
+  onDownload,
   onRouteCategoryAdd,
   onRouteCategoryDelete,
   onRouteCategoryRename,
@@ -1093,6 +1095,7 @@ const ControlPanel: React.FC<ControlPanelProps> = ({
                 onImport: onBookmarkImport,
                 onBulkPaste: onBookmarkBulkPaste,
                 exportUrl: bookmarkExportUrl,
+                onDownload,
             }}
             rt={{
                 routes: savedRoutes,
@@ -1113,6 +1116,7 @@ const ControlPanel: React.FC<ControlPanelProps> = ({
                 onCategoryReorder: onRouteCategoryReorder,
                 onRouteReorder: onRouteReorder,
                 routesExportAllUrl: routesExportAllUrl,
+                onDownload,
                 onRoutesImportAll: onRoutesImportAll,
             }}
           />

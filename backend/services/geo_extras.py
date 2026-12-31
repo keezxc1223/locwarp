@@ -1,8 +1,6 @@
 """Extra geo services wired up in v0.2.22+.
 
-- Timezone (TimezoneDB)
-- Photon search / reverse (komoot's OSM geocoder, fallback to Nominatim)
-- Overpass 'nearby POI' lookup
+- Timezone (Open-Meteo)
 - OSRM table-based multi-stop waypoint optimization
 """
 
@@ -10,148 +8,46 @@ from __future__ import annotations
 
 import logging
 import math
+import time
 from itertools import permutations
 
 import httpx
 
-from config import OSRM_BASE_URL
+from config import APP_USER_AGENT, OSRM_BASE_URL
 from models.schemas import (
     Coordinate,
-    GeocodingResult,
-    NearbyPoi,
     TimezoneInfo,
 )
 
 logger = logging.getLogger(__name__)
 
 _TIMEOUT = httpx.Timeout(10.0, connect=5.0)
+_HEADERS = {"User-Agent": APP_USER_AGENT}
 
-# ── TimezoneDB ────────────────────────────────────────────
+# ── Timezone (Open-Meteo, no key) ──────────────────────────
 
-TIMEZONEDB_KEY = "7JDL6A118RWJ"
-TIMEZONEDB_URL = "https://api.timezonedb.com/v2.1/get-time-zone"
+TIMEZONE_URL = "https://api.open-meteo.com/v1/forecast"
 
 
 async def get_timezone(lat: float, lng: float) -> TimezoneInfo | None:
-    params = {"key": TIMEZONEDB_KEY, "format": "json", "by": "position", "lat": lat, "lng": lng}
+    # Two decimals (about 1 km) are plenty for a time zone.
+    params = {"latitude": round(lat, 2), "longitude": round(lng, 2),
+              "timezone": "auto", "forecast_days": 1}
     try:
-        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
-            resp = await client.get(TIMEZONEDB_URL, params=params)
+        async with httpx.AsyncClient(timeout=_TIMEOUT, headers=_HEADERS) as client:
+            resp = await client.get(TIMEZONE_URL, params=params)
             resp.raise_for_status()
             data = resp.json()
-        if data.get("status") != "OK":
-            logger.info("TimezoneDB returned non-OK: %s", data.get("message"))
-            return None
         return TimezoneInfo(
-            zone=data.get("zoneName", ""),
-            gmt_offset_seconds=int(data.get("gmtOffset", 0)),
-            abbreviation=data.get("abbreviation", ""),
-            timestamp=int(data.get("timestamp", 0)),
+            zone=data["timezone"],
+            gmt_offset_seconds=int(data["utc_offset_seconds"]),
+            abbreviation=data.get("timezone_abbreviation", ""),
+            timestamp=int(time.time()),
         )
-    except httpx.HTTPError as e:
-        logger.warning("TimezoneDB request failed: %s", e)
+    except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
+        logger.warning("Timezone lookup failed: %s", type(e).__name__)
         return None
 
-
-# ── Photon (komoot) with Nominatim fallback ────────────────
-
-PHOTON_BASE_URL = "https://photon.komoot.io"
-NOMINATIM_FALLBACK_URL = "https://nominatim.openstreetmap.org"
-
-
-def _photon_to_result(feat: dict) -> GeocodingResult | None:
-    try:
-        geom = feat.get("geometry") or {}
-        coords = geom.get("coordinates") or []
-        if len(coords) < 2:
-            return None
-        lng, lat = float(coords[0]), float(coords[1])
-        props = feat.get("properties") or {}
-        # Build a display_name similar to Nominatim's comma-separated path.
-        parts = []
-        for key in ("name", "street", "housenumber", "suburb", "city",
-                    "county", "state", "postcode", "country"):
-            val = props.get(key)
-            if val and val not in parts:
-                parts.append(str(val))
-        display_name = ", ".join(parts) if parts else props.get("name", "")
-        return GeocodingResult(
-            display_name=display_name,
-            lat=lat,
-            lng=lng,
-            type=props.get("osm_key", "") or props.get("type", ""),
-            importance=0.0,
-            country_code=(props.get("countrycode") or "").lower(),
-        )
-    except (KeyError, ValueError, TypeError):
-        return None
-
-
-async def photon_search(query: str, limit: int = 5) -> list[GeocodingResult]:
-    params = {"q": query, "limit": min(limit, 40)}
-    try:
-        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
-            resp = await client.get(f"{PHOTON_BASE_URL}/api", params=params)
-            resp.raise_for_status()
-            data = resp.json()
-        feats = data.get("features") or []
-        out: list[GeocodingResult] = []
-        for f in feats:
-            r = _photon_to_result(f)
-            if r:
-                out.append(r)
-        return out
-    except httpx.HTTPError as e:
-        logger.info("Photon search failed, will fall back: %s", e)
-        return []
-
-
-async def photon_reverse(lat: float, lng: float) -> GeocodingResult | None:
-    params = {"lat": lat, "lon": lng}
-    try:
-        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
-            resp = await client.get(f"{PHOTON_BASE_URL}/reverse", params=params)
-            resp.raise_for_status()
-            data = resp.json()
-        feats = data.get("features") or []
-        for f in feats:
-            r = _photon_to_result(f)
-            if r:
-                return r
-        return None
-    except httpx.HTTPError as e:
-        logger.info("Photon reverse failed, will fall back: %s", e)
-        return None
-
-
-# ── Overpass 'nearby POI' ──────────────────────────────────
-
-# Multiple mirrors so we degrade gracefully when the main server is rate-
-# limiting / busy. Tried in order; first one that returns 200 wins. Mirrors
-# pulled from the official Overpass server list (Kumi Systems is the most
-# reliable third-party mirror as of 2025/2026).
-OVERPASS_URL = "https://overpass-api.de/api/interpreter"
-OVERPASS_MIRRORS: list[str] = [
-    "https://overpass-api.de/api/interpreter",
-    "https://overpass.kumi.systems/api/interpreter",
-    "https://overpass.private.coffee/api/interpreter",
-    "https://overpass.osm.ch/api/interpreter",
-]
-
-# Categories worth showing to the user (amenity, shop, tourism, public_transport,
-# leisure). Each maps to a tag filter used inside the Overpass query.
-POI_CATEGORIES = {
-    "amenity": "restaurant|cafe|fast_food|bar|pub|food_court|ice_cream|bank|atm|pharmacy|hospital|clinic|dentist|police|fire_station|fuel|parking|toilets|school|university|kindergarten|library|place_of_worship|theatre|cinema|nightclub|post_office|townhall",
-    "shop": "convenience|supermarket|mall|department_store|bakery|butcher|clothes|shoes|electronics|hardware|jewelry|books|gift|hairdresser|beauty|optician",
-    "tourism": "attraction|museum|viewpoint|hotel|hostel|guest_house|motel|artwork|gallery|theme_park|zoo|aquarium|information",
-    "leisure": "park|playground|garden|sports_centre|pitch|stadium|nature_reserve|fitness_centre|swimming_pool|track|water_park|dog_park|marina",
-    "public_transport": "station|stop_position|platform",
-    "railway": "station|halt|subway_entrance|tram_stop",
-    "highway": "bus_stop",
-    "aeroway": "aerodrome|terminal|gate",
-    "natural": "beach|peak|spring|cave_entrance",
-    "historic": "monument|memorial|castle|ruins|archaeological_site|wayside_shrine",
-}
 
 def _haversine_m(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     R = 6371000.0
@@ -161,91 +57,6 @@ def _haversine_m(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     dl = math.radians(lng2 - lng1)
     a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
     return 2 * R * math.asin(math.sqrt(a))
-
-
-_OVERPASS_HEADERS = {
-    # Overpass enforces User-Agent identification; some mirrors return 406
-    # to anonymous clients (the python-httpx default UA gets caught up in
-    # bot filters). Mirror what other OSM clients send.
-    "User-Agent": "LocWarp/0.2.77 (https://github.com/keezxc1223/locwarp)",
-    "Accept": "application/json",
-}
-
-
-async def _overpass_post(query: str) -> dict | None:
-    """POST a query to Overpass with mirror fallback. Returns parsed JSON or None.
-
-    Tries each mirror in order; on any HTTPError (timeout, 429, 5xx, network)
-    it logs the failure and moves to the next. Stops as soon as one returns
-    valid JSON. Logs the final-mirror error so callers can surface it.
-    """
-    last_err: Exception | None = None
-    for mirror in OVERPASS_MIRRORS:
-        try:
-            async with httpx.AsyncClient(
-                timeout=httpx.Timeout(25.0, connect=6.0),
-                headers=_OVERPASS_HEADERS,
-            ) as client:
-                resp = await client.post(mirror, data={"data": query})
-                resp.raise_for_status()
-                return resp.json()
-        except httpx.HTTPError as e:
-            last_err = e
-            logger.info("Overpass mirror %s failed: %s", mirror, e)
-            continue
-        except ValueError as e:  # JSON decode
-            last_err = e
-            logger.info("Overpass mirror %s returned non-JSON: %s", mirror, e)
-            continue
-    if last_err:
-        logger.warning("All Overpass mirrors failed; last error: %s", last_err)
-    return None
-
-
-async def nearby_pois(lat: float, lng: float, radius_m: int = 200, limit: int = 40) -> list[NearbyPoi]:
-    filters = []
-    for tag, values in POI_CATEGORIES.items():
-        filters.append(f'node(around:{radius_m},{lat},{lng})["{tag}"~"^({values})$"];')
-    query = "[out:json][timeout:15];\n(\n" + "\n".join(filters) + "\n);\nout body center;"
-    data = await _overpass_post(query)
-    if data is None:
-        return []
-
-    results: list[NearbyPoi] = []
-    for el in data.get("elements") or []:
-        try:
-            plat = el.get("lat")
-            plng = el.get("lon")
-            if plat is None or plng is None:
-                center = el.get("center") or {}
-                plat = center.get("lat")
-                plng = center.get("lon")
-            if plat is None or plng is None:
-                continue
-            tags = el.get("tags") or {}
-            name = tags.get("name") or tags.get("name:en") or tags.get("ref") or ""
-            if not name:
-                continue  # skip unnamed POIs to keep list focused
-            cat, sub = "", ""
-            for k in ("amenity", "shop", "tourism", "public_transport", "railway", "highway"):
-                if k in tags:
-                    cat = k
-                    sub = tags[k]
-                    break
-            results.append(NearbyPoi(
-                id=str(el.get("id") or f"{plat},{plng}"),
-                name=name,
-                category=cat,
-                subcategory=sub,
-                lat=float(plat),
-                lng=float(plng),
-                distance_m=_haversine_m(lat, lng, float(plat), float(plng)),
-            ))
-        except (ValueError, TypeError):
-            continue
-
-    results.sort(key=lambda p: p.distance_m)
-    return results[:limit]
 
 
 # ── OSRM Table multi-stop optimize ─────────────────────────
@@ -307,15 +118,15 @@ async def osrm_table(coords: list[Coordinate], profile: str = "foot") -> list[li
     coord_str = ";".join(f"{c.lng},{c.lat}" for c in coords)
     url = f"{OSRM_BASE_URL}/table/v1/{osrm_profile}/{coord_str}?annotations=duration"
     try:
-        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+        async with httpx.AsyncClient(timeout=_TIMEOUT, headers=_HEADERS) as client:
             resp = await client.get(url)
             resp.raise_for_status()
             data = resp.json()
         if data.get("code") != "Ok":
             return None
         return data.get("durations")
-    except httpx.HTTPError as e:
-        logger.warning("OSRM table failed: %s", e)
+    except (httpx.HTTPError, ValueError) as e:
+        logger.warning("OSRM table failed: %s", type(e).__name__)
         return None
 
 
@@ -337,18 +148,22 @@ async def valhalla_matrix(coords: list[Coordinate], profile: str = "foot") -> li
     }
     url = f"{VALHALLA_BASE_URL}/sources_to_targets"
     try:
-        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+        async with httpx.AsyncClient(timeout=_TIMEOUT, headers=_HEADERS) as client:
             resp = await client.post(url, json=body)
             resp.raise_for_status()
             data = resp.json()
-    except httpx.HTTPError as e:
-        logger.warning("Valhalla matrix failed: %s", e)
+    except (httpx.HTTPError, ValueError) as e:
+        logger.warning("Valhalla matrix failed: %s", type(e).__name__)
         return None
     rows = data.get("sources_to_targets") or []
     if not rows:
         return None
     n = len(coords)
-    matrix: list[list[float]] = [[0.0] * n for _ in range(n)]
+    # None until the server answers for that pair: 0 would read as "no
+    # distance at all" and pull unreachable points to the front.
+    matrix: list[list[float | None]] = [[None] * n for _ in range(n)]
+    for i in range(n):
+        matrix[i][i] = 0.0
     try:
         for i, row in enumerate(rows):
             for cell in row:
@@ -363,65 +178,101 @@ async def valhalla_matrix(coords: list[Coordinate], profile: str = "foot") -> li
     return matrix
 
 
-def optimize_order_nearest_neighbor(
-    durations: list[list[float]], keep_first: bool,
-) -> list[int]:
-    """Nearest-neighbour TSP heuristic. For small N (<=10) this is close
-    to optimal and avoids pulling in a full TSP solver."""
+def complete_matrix(
+    durations: list | None, coords: list[Coordinate], profile: str = "foot",
+) -> tuple[list[list[float]] | None, bool]:
+    """Check a server's matrix and fill its gaps.
+
+    A pair without a road between it comes back as null; those get a
+    straight-line estimate, scaled up so a real road is preferred. Returns
+    ``(matrix, had_gaps)``, or ``(None, False)`` when the shape is unusable.
+    """
+    n = len(coords)
+    if not isinstance(durations, list) or len(durations) != n or any(
+        not isinstance(row, list) or len(row) != n for row in durations
+    ):
+        return None, False
+    estimate = haversine_duration_matrix(coords, profile)
+    gaps = False
+    out: list[list[float]] = []
+    for i, row in enumerate(durations):
+        new_row: list[float] = []
+        for j, d in enumerate(row):
+            if isinstance(d, (int, float)) and math.isfinite(d) and d >= 0:
+                new_row.append(float(d))
+            else:
+                gaps = gaps or i != j
+                new_row.append(estimate[i][j] * _NO_ROAD_FACTOR)
+        out.append(new_row)
+    return out, gaps
+
+
+_NO_ROAD_FACTOR = 3.0
+
+
+def optimize_order(durations: list[list[float]], keep_first: bool) -> list[int]:
+    """A short visiting order over all points. Expects a matrix without gaps.
+    Exact up to 8 points; beyond that nearest neighbour, then 2-opt."""
     n = len(durations)
     if n <= 2:
         return list(range(n))
-    start = 0 if keep_first else min(range(n), key=lambda i: sum(durations[i]))
-    visited = {start}
-    order = [start]
-    while len(visited) < n:
-        cur = order[-1]
-        best = None
-        best_d = float("inf")
-        for j in range(n):
-            if j in visited:
-                continue
-            d = durations[cur][j]
-            if d is None:
-                continue
-            if d < best_d:
-                best_d = d
-                best = j
-        if best is None:
-            break
-        order.append(best)
-        visited.add(best)
+    if n <= 8:
+        rest = list(range(1, n)) if keep_first else list(range(n))
+        head = [0] if keep_first else []
+        return min((head + list(p) for p in permutations(rest)),
+                   key=lambda o: _route_total(durations, o))
+    order = _nearest_neighbor(durations, keep_first)
+    return _two_opt(durations, order, 1 if keep_first else 0)
+
+
+def _nearest_neighbor(durations: list[list[float]], keep_first: bool) -> list[int]:
+    n = len(durations)
+    order = [0 if keep_first else min(range(n), key=lambda i: sum(durations[i]))]
+    left = set(range(n)) - set(order)
+    while left:
+        row = durations[order[-1]]
+        nxt = min(left, key=lambda j: (row[j], j))
+        order.append(nxt)
+        left.remove(nxt)
     return order
 
 
 def _route_total(durations: list[list[float]], order: list[int]) -> float:
-    total = 0.0
-    for a, b in zip(order, order[1:]):
-        d = durations[a][b]
-        if d is None:
-            return float("inf")
-        total += d
-    return total
+    return sum(durations[a][b] for a, b in zip(order, order[1:]))
 
 
-def optimize_order_exact(
-    durations: list[list[float]], keep_first: bool,
-) -> list[int]:
-    """Brute-force optimal ordering for <=8 points."""
-    n = len(durations)
-    indices = list(range(n))
-    if keep_first:
-        head = [0]
-        rest = indices[1:]
-    else:
-        head = []
-        rest = indices
-    best_order: list[int] = indices
-    best_d = float("inf")
-    for perm in permutations(rest):
-        order = head + list(perm)
-        d = _route_total(durations, order)
-        if d < best_d:
-            best_d = d
-            best_order = order
-    return best_order
+# Keeps the search short on slow PCs with a hundred points or more.
+_TWO_OPT_SECONDS = 1.0
+
+
+def _two_opt(durations: list[list[float]], order: list[int], first: int) -> list[int]:
+    """Undo crossings by reversing stretches while that shortens the route.
+    Positions before *first* stay put. Uses forward and backward sums, since
+    one-way roads make the two directions differ."""
+    n = len(order)
+    deadline = time.monotonic() + _TWO_OPT_SECONDS
+    improved = True
+    while improved:
+        improved = False
+        for i in range(first, n - 1):
+            if time.monotonic() > deadline:
+                return order
+            before = order[i - 1] if i > 0 else None
+            forward = backward = 0.0
+            for j in range(i + 1, n):
+                a, b = order[j - 1], order[j]
+                forward += durations[a][b]
+                backward += durations[b][a]
+                after = order[j + 1] if j + 1 < n else None
+                old, new = forward, backward
+                if before is not None:
+                    old += durations[before][order[i]]
+                    new += durations[before][order[j]]
+                if after is not None:
+                    old += durations[order[j]][after]
+                    new += durations[order[i]][after]
+                if new < old - 1e-9:
+                    order[i:j + 1] = order[i:j + 1][::-1]
+                    improved = True
+                    break
+    return order

@@ -21,6 +21,7 @@ import type { RenderMode, RenderModeInfo } from '../types/electron';
 
 interface Props {
   onOpenLogFolder: () => void;
+  onExportDiagnostics: () => Promise<void>;
   // Fires the AMFI "reveal Developer Mode" request against the connected
   // iPhone. App resolves the target device + surfaces a toast if none is
   // connected. Lives here permanently (not gated on dev-mode state) so the
@@ -82,9 +83,10 @@ const Help: React.FC<{ title: string }> = ({ title }) => (
  * frequently-changed controls (path source, geocode provider, connection
  * toggles) deliberately stay in their contextual pages.
  */
-const SettingsPage: React.FC<Props> = ({ onOpenLogFolder, onEnableDeveloperMode }) => {
+const SettingsPage: React.FC<Props> = ({ onOpenLogFolder, onExportDiagnostics, onEnableDeveloperMode }) => {
   const t = useT();
   const [devModeBusy, setDevModeBusy] = useState(false);
+  const [reportBusy, setReportBusy] = useState(false);
   const [renderInfo, setRenderInfo] = useState<RenderModeInfo | null>(null);
   const [renderDirty, setRenderDirty] = useState(false);
   const update = useUpdateCheck();
@@ -200,6 +202,22 @@ const SettingsPage: React.FC<Props> = ({ onOpenLogFolder, onEnableDeveloperMode 
       <Group id="general" title={t('settings.group_general')} open={open} onToggle={toggle}>
         <button type="button" className="ios-row ios-row-tap" onClick={openInitial} title={t('status.set_initial_tooltip')}>
           <span className="ios-row-label">{t('status.set_initial')}</span>
+          <Chevron />
+        </button>
+        <button
+          type="button"
+          className="ios-row ios-row-tap"
+          disabled={reportBusy}
+          title={t('diag_report.tooltip')}
+          onClick={async () => {
+            setReportBusy(true);
+            try { await onExportDiagnostics(); }
+            finally { setReportBusy(false); }
+          }}
+        >
+          <span className="ios-row-label">
+            {reportBusy ? t('diag_report.working') : t('diag_report.button')} <Help title={t('diag_report.tooltip')} />
+          </span>
           <Chevron />
         </button>
         <button type="button" className="ios-row ios-row-tap" onClick={onOpenLogFolder} title={t('status.open_log_tooltip')}>

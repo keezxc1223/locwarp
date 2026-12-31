@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 
 import httpx
 
 from config import (
+    APP_USER_AGENT,
     BROUTER_BASE_URL,
     DEFAULT_ROUTE_ENGINE,
     OSRM_BASE_URL,
@@ -18,6 +21,8 @@ from config import (
     ROUTE_ENGINES_ALLOWED,
     VALHALLA_BASE_URL,
 )
+
+from services.interpolator import lng_delta, wrap_lng
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +78,27 @@ _BROUTER_PROFILE = {
 }
 
 _TIMEOUT = httpx.Timeout(8.0, connect=4.0)
+_HEADERS = {"User-Agent": APP_USER_AGENT}
+
+# Planned routes, shared by every device: a group asks for the same leg once
+# per phone, and a loop asks for the same legs every lap. Failures are never
+# stored. Insertion-ordered, oldest first.
+_CACHE_TTL_S = 6 * 3600.0
+_CACHE_MAX = 500
+_cache: dict[tuple, tuple[float, dict]] = {}
+_inflight: dict[tuple, asyncio.Task] = {}
+
+# The public servers ask for at most one request per second.
+_MIN_GAP_S = 1.0
+_next_slot: dict[str, float] = {}
+
+
+async def _wait_turn(host: str) -> None:
+    now = time.monotonic()
+    slot = max(now, _next_slot.get(host, 0.0))
+    _next_slot[host] = slot + _MIN_GAP_S
+    if slot > now:
+        await asyncio.sleep(slot - now)
 
 
 def _haversine_m(a_lat: float, a_lng: float, b_lat: float, b_lng: float) -> float:
@@ -102,7 +128,7 @@ def _straight_line_fallback(waypoints: list[tuple[float, float]], walking_speed_
         steps = max(1, int(seg_d / step_m))
         for s in range(1, steps + 1):
             t = s / steps
-            coords.append([a_lat + (b_lat - a_lat) * t, a_lng + (b_lng - a_lng) * t])
+            coords.append([a_lat + (b_lat - a_lat) * t, wrap_lng(a_lng + lng_delta(a_lng, b_lng) * t)])
         total_distance += seg_d
         leg_durations.append(seg_d / walking_speed_mps)
     return {
@@ -152,6 +178,27 @@ def _decode_polyline6(encoded: str) -> list[tuple[float, float]]:
         lng += dlng
         coords.append((lat / 1e6, lng / 1e6))
     return coords
+
+
+def _finish(key: tuple, task: asyncio.Task) -> None:
+    if _inflight.get(key) is task:
+        del _inflight[key]
+    # exception() also marks it as seen, for when every caller was stopped.
+    if task.cancelled() or task.exception() is not None:
+        return
+    result = task.result()
+    if not result.get("coords"):
+        return
+    _cache.pop(key, None)
+    _cache[key] = (time.monotonic(), result)
+    while len(_cache) > _CACHE_MAX:
+        del _cache[next(iter(_cache))]
+
+
+def _copy(route: dict) -> dict:
+    """Callers may change the lists; the cached route must stay as it was."""
+    return {**route, "coords": [list(c) for c in route["coords"]],
+            "leg_durations": list(route["leg_durations"])}
 
 
 def _normalise_engine(engine: str | None) -> str:
@@ -240,13 +287,23 @@ class RouteService:
         # region. A single transient blip (demo-server 502s, etc.)
         # would otherwise force every subsequent leg of a random walk
         # onto a straight line for the rest of the cache window.
+        # Six decimals are about 10 cm.
+        key = (engine, profile, tuple((round(a, 6), round(b, 6)) for a, b in waypoints))
+        hit = _cache.get(key)
+        if hit is not None and time.monotonic() - hit[0] < _CACHE_TTL_S:
+            return _copy(hit[1])
+        task = _inflight.get(key)
+        # A task left over from another event loop would never finish here.
+        if task is None or task.get_loop() is not asyncio.get_running_loop():
+            task = asyncio.create_task(self._request(waypoints, profile, engine))
+            _inflight[key] = task
+            task.add_done_callback(lambda t: _finish(key, t))
         try:
-            if engine == ROUTE_ENGINE_VALHALLA:
-                return await self._fetch_valhalla(waypoints, profile)
-            if engine == ROUTE_ENGINE_BROUTER:
-                return await self._fetch_brouter(waypoints, profile)
-            return await self._fetch_osrm(waypoints, profile, engine)
-        except (httpx.HTTPError, httpx.TimeoutException, RuntimeError) as e:
+            # shield: one caller being stopped must not cancel it for others.
+            return _copy(await asyncio.shield(task))
+        # The non-HTTP ones: the server answered
+        # with something that is not a route.
+        except (httpx.HTTPError, RuntimeError, ValueError, LookupError, TypeError, AttributeError) as e:
             logger.warning(
                 "%s failed (%s); using straight-line fallback for this leg",
                 engine, type(e).__name__,
@@ -257,6 +314,14 @@ class RouteService:
                 except Exception:
                     logger.exception("route fallback callback failed")
             return _straight_line_fallback(waypoints)
+
+    async def _request(self, waypoints: list[tuple[float, float]], profile: str, engine: str) -> dict:
+        await _wait_turn(engine)
+        if engine == ROUTE_ENGINE_VALHALLA:
+            return await self._fetch_valhalla(waypoints, profile)
+        if engine == ROUTE_ENGINE_BROUTER:
+            return await self._fetch_brouter(waypoints, profile)
+        return await self._fetch_osrm(waypoints, profile, engine)
 
     # ------------------------------------------------------------------
     # OSRM (demo + FOSSGIS)
@@ -281,13 +346,12 @@ class RouteService:
         coords_str = ";".join(f"{lng},{lat}" for lat, lng in waypoints)
         url = (
             f"{base}/route/v1/{osrm_profile}/{coords_str}"
-            "?overview=full&geometries=geojson&steps=true"
-            "&annotations=duration,distance"
+            "?overview=full&geometries=geojson"
         )
 
         logger.debug("OSRM request (%s): %s", engine, url)
 
-        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+        async with httpx.AsyncClient(timeout=_TIMEOUT, headers=_HEADERS) as client:
             resp = await client.get(url)
             resp.raise_for_status()
             data = resp.json()
@@ -326,7 +390,7 @@ class RouteService:
         url = f"{VALHALLA_BASE_URL}/route"
         logger.debug("Valhalla request: %s body=%s", url, body)
 
-        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+        async with httpx.AsyncClient(timeout=_TIMEOUT, headers=_HEADERS) as client:
             resp = await client.post(url, json=body)
             resp.raise_for_status()
             data = resp.json()
@@ -396,7 +460,7 @@ class RouteService:
         )
         logger.debug("BRouter request: %s", url)
 
-        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+        async with httpx.AsyncClient(timeout=_TIMEOUT, headers=_HEADERS) as client:
             resp = await client.get(url)
             resp.raise_for_status()
             data = resp.json()

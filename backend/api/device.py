@@ -2,6 +2,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from models.schemas import DeviceInfo
+from services.tasks import spawn
 
 router = APIRouter(prefix="/api/device", tags=["device"])
 
@@ -720,7 +721,12 @@ async def _cleanup_wifi_connection_for(udid: str, *, caller: str) -> bool:
     from main import app_state
     dm = _dm()
     conn = dm._connections.get(udid)
-    if conn is None or getattr(conn, "connection_type", "") != "Network":
+    if conn is None:
+        # Nothing left of it at all. After failed restarts the connection
+        # can be gone while the engine or the primary slot still remains.
+        if udid not in app_state.simulation_engines and app_state._primary_udid != udid:
+            return False
+    elif getattr(conn, "connection_type", "") != "Network":
         return False
 
     # Stop the running simulation BEFORE we close the underlying lockdown,
@@ -729,27 +735,16 @@ async def _cleanup_wifi_connection_for(udid: str, *, caller: str) -> bool:
     old_eng = app_state.simulation_engines.get(udid)
     if old_eng is not None:
         try:
-            from models.schemas import SimulationState as _SS
-            old_eng.state = _SS.DISCONNECTED
-            try:
-                await old_eng._emit("state_change", {"state": old_eng.state.value})
-            except Exception:
-                _tunnel_logger.debug(
-                    "[%s] disconnected state_change emit failed", caller, exc_info=True,
-                )
-            old_eng._stop_event.set()
-            old_eng._pause_event.set()  # unstick anyone awaiting pause_event
-            active = getattr(old_eng, "_active_task", None)
-            if active is not None and not active.done():
-                active.cancel()
+            await old_eng.abandon()
         except Exception:
             _tunnel_logger.debug(
                 "[%s] failed to stop old engine for %s", caller, udid, exc_info=True,
             )
 
     try:
-        await dm.disconnect(udid)
-        _tunnel_logger.info("[%s] Disconnected WiFi device %s", caller, udid)
+        if conn is not None:
+            await dm.disconnect(udid)
+            _tunnel_logger.info("[%s] Disconnected WiFi device %s", caller, udid)
     except (OSError, RuntimeError):
         _tunnel_logger.exception("[%s] Failed to disconnect %s", caller, udid)
     app_state.simulation_engines.pop(udid, None)
@@ -919,7 +914,7 @@ async def _attempt_tunnel_restart(
                     "Resuming sim from snapshot after tunnel restart for %s (kind=%s)",
                     dev_info.udid, snapshot.get("kind"),
                 )
-                asyncio.create_task(new_eng.resume_from_snapshot(snapshot))
+                spawn(new_eng.resume_from_snapshot(snapshot))
         else:
             # Group-mode: if this WiFi device was a follower of some other
             # primary (USB or WiFi), restart broke the follower task. Re-
@@ -928,7 +923,7 @@ async def _attempt_tunnel_restart(
             # triple-device groups stay locked together across a blip.
             try:
                 from main import _auto_sync_new_device_to_primary
-                asyncio.create_task(_auto_sync_new_device_to_primary(dev_info.udid))
+                spawn(_auto_sync_new_device_to_primary(dev_info.udid))
             except Exception:
                 _tunnel_logger.exception(
                     "Auto-sync after tunnel restart failed for %s", dev_info.udid,
@@ -960,11 +955,11 @@ async def _attempt_tunnel_restart(
             "Tunnel restart for %s started but post-setup failed; rolling back",
             udid,
         )
-        # Roll back the new runner we registered. Leave the old runner
-        # entry empty so the outer retry loop tries a fresh new one.
+        # Put the old runner's entry back: the outer retry loop only goes on
+        # (and only cleans up in the end) while its own runner is registered.
         async with _tunnels_lock:
             if _tunnels.get(udid) is new_runner:
-                _tunnels.pop(udid, None)
+                _tunnels[udid] = original_runner
         try:
             await new_runner.stop()
         except Exception:
@@ -1041,20 +1036,7 @@ async def _per_tunnel_watchdog(udid: str, runner: TunnelRunner) -> None:
                 # snapshot we just captured drives resume_from_snapshot back to
                 # the same leg / segment.
                 try:
-                    from models.schemas import SimulationState as _SS
-                    old_eng.state = _SS.DISCONNECTED
-                    try:
-                        await old_eng._emit("state_change", {"state": old_eng.state.value})
-                    except Exception:
-                        _tunnel_logger.debug(
-                            "Disconnected state_change emit failed during watchdog pause",
-                            exc_info=True,
-                        )
-                    old_eng._stop_event.set()
-                    old_eng._pause_event.set()  # unstick anyone awaiting pause_event
-                    active = getattr(old_eng, "_active_task", None)
-                    if active is not None and not active.done():
-                        active.cancel()
+                    await old_eng.abandon()
                 except Exception:
                     _tunnel_logger.exception(
                         "Failed to park engine for %s before tunnel restart", udid,

@@ -10,7 +10,7 @@ from pathlib import Path
 
 from config import BOOKMARKS_FILE
 from models.schemas import Bookmark, BookmarkCategory, BookmarkStore
-from services.json_safe import safe_load_json, safe_write_json
+from services.json_safe import StorageError, safe_load_json, safe_write_json, salvage
 
 logger = logging.getLogger(__name__)
 
@@ -58,20 +58,27 @@ class BookmarkManager:
         if data is None:
             logger.info("No bookmark file (or unreadable); using defaults")
             return
-        try:
-            self.store = BookmarkStore(**data)
-            logger.info(
-                "Loaded %d bookmarks in %d categories",
-                len(self.store.bookmarks),
-                len(self.store.categories),
-            )
-        except Exception as exc:
-            logger.warning("Bookmark payload failed schema validation: %s", exc)
+        path = Path(BOOKMARKS_FILE)
+        categories = salvage(path, data, "categories", BookmarkCategory)
+        if not any(c.id == "default" for c in categories):
+            categories = self.store.categories + categories
+        bookmarks = salvage(path, data, "bookmarks", Bookmark)
+        known = {c.id for c in categories}
+        for b in bookmarks:
+            if b.category_id not in known:
+                b.category_id = "default"
+        self.store = BookmarkStore(categories=categories, bookmarks=bookmarks)
+        logger.info(
+            "Loaded %d bookmarks in %d categories",
+            len(self.store.bookmarks),
+            len(self.store.categories),
+        )
 
     def _save(self) -> None:
         """Persist the current store to disk via atomic tmp + rename."""
         payload = json.loads(self.store.model_dump_json())
-        safe_write_json(Path(BOOKMARKS_FILE), payload)
+        if not safe_write_json(Path(BOOKMARKS_FILE), payload):
+            raise StorageError("bookmarks.json could not be written")
 
     # ------------------------------------------------------------------
     # Categories
@@ -238,6 +245,18 @@ class BookmarkManager:
         self._save()
         return bm
 
+    def create_bookmarks(self, items: list[dict]) -> int:
+        """Create many bookmarks with a single write. Each item holds name,
+        lat, lng and optionally address."""
+        now = _now_iso()
+        self.store.bookmarks.extend(
+            Bookmark(id=str(uuid.uuid4()), created_at=now, last_used_at=now, **item)
+            for item in items
+        )
+        if items:
+            self._save()
+        return len(items)
+
     def update_bookmark(self, bm_id: str, **kwargs: object) -> Bookmark | None:
         """Update a bookmark's fields. Returns ``None`` if not found."""
         bm = self._find_bookmark(bm_id)
@@ -307,16 +326,22 @@ class BookmarkManager:
         Returns the number of bookmarks imported.
         """
         try:
-            incoming = BookmarkStore(**json.loads(data))
-        except Exception as exc:
+            raw = json.loads(data)
+        except ValueError as exc:
             logger.error("Invalid bookmark JSON: %s", exc)
             return 0
+        incoming = BookmarkStore(
+            categories=salvage(None, raw, "categories", BookmarkCategory),
+            bookmarks=salvage(None, raw, "bookmarks", Bookmark),
+        )
 
         existing_cat_ids = {c.id for c in self.store.categories}
+        new_categories = 0
         for cat in incoming.categories:
             if cat.id not in existing_cat_ids:
                 self.store.categories.append(cat)
                 existing_cat_ids.add(cat.id)
+                new_categories += 1
 
         existing_bm_ids = {b.id for b in self.store.bookmarks}
         imported = 0
@@ -329,7 +354,7 @@ class BookmarkManager:
                 existing_bm_ids.add(bm.id)
                 imported += 1
 
-        if imported:
+        if imported or new_categories:
             self._save()
         logger.info("Imported %d bookmarks", imported)
         return imported

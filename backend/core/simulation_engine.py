@@ -14,6 +14,7 @@ from models.schemas import (
     SimulationState,
     SimulationStatus,
 )
+from services.location_service import DeviceLostError
 from services.interpolator import RouteInterpolator
 from services.route_service import RouteService
 from config import SPEED_PROFILES, SpeedProfile
@@ -85,6 +86,18 @@ class EtaTracker:
 
 # ── Simulation Engine ───────────────────────────────────────────────────
 
+class RoutePushFailed(ConnectionError):
+    """A movement leg stopped because positions no longer reach the device.
+
+    ``remaining`` is the rest of the leg, starting at the last position that
+    did reach it, so the caller can carry on from there.
+    """
+
+    def __init__(self, remaining: list[Coordinate]) -> None:
+        super().__init__("position push failed repeatedly")
+        self.remaining = remaining
+
+
 class SimulationEngine:
     """Central controller that orchestrates all movement modes.
 
@@ -112,10 +125,27 @@ class SimulationEngine:
         # Serialises location writes, so a slow re-push cannot land after a
         # newer position or after a restore.
         self._position_lock = asyncio.Lock()
+        # For the device status panel: when a location last reached the device
+        # (epoch seconds), the last write error if nothing got through since,
+        # and what became of the last restore: "pending", "confirmed" (the
+        # device accepted it), "not_needed" (no location had been sent over
+        # this connection) or "failed". None while a location is held.
+        self.last_write_at: float | None = None
+        self.last_write_error: str | None = None
+        self.restore_status: str | None = None
         self.event_callback = event_callback
 
         # Task management
         self._active_task: asyncio.Task | None = None
+        # Commands (start / teleport / stop / restore) run one at a time, and
+        # a start that was overtaken by a newer command is dropped. `state`
+        # alone cannot tell whether something is running: a route that is
+        # still being planned leaves the engine IDLE for several seconds.
+        self._command_lock = asyncio.Lock()
+        self._command_epoch: int = 0
+        # Set while this device mirrors the primary one (see main.py). Any
+        # command aimed at this device ends the mirroring.
+        self.follow_task: asyncio.Task | None = None
         self._paused_from: SimulationState | None = None
         self._pause_event = asyncio.Event()
         self._pause_event.set()  # set = running, clear = paused
@@ -145,10 +175,10 @@ class SimulationEngine:
         self._active_route_coords: list[Coordinate] = []
         self._active_speed_profile: "SpeedProfile | None" = None
         self._pending_speed_profile: "SpeedProfile | None" = None
-        # True when the last _move_along_route gave up on push failures
-        # instead of finishing, so finite handlers (flower) can retry the
-        # leg rather than silently skipping ahead.
-        self._route_push_failed: bool = False
+        # Index of the flower being visited, so a reconnect continues there.
+        self._flower_index: int = 0
+        # Stops already reached this lap in jump mode, for the same reason.
+        self._jump_reached: int = 0
         # User-facing waypoints used for waypoint_progress emission.
         # Set by route_loop / multi_stop / navigator before each call to
         # _move_along_route, so highlight events refer to the named
@@ -199,31 +229,86 @@ class SimulationEngine:
 
     # ── Public API ───────────────────────────────────────────
 
+    @property
+    def busy(self) -> bool:
+        """A movement is running or still being prepared."""
+        return (
+            self._active_task is not None and not self._active_task.done()
+        ) or self.state not in (SimulationState.IDLE, SimulationState.DISCONNECTED)
+
+    def _new_command(self) -> int:
+        """Register a command for this device and return its number."""
+        self._command_epoch += 1
+        task, self.follow_task = self.follow_task, None
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+        return self._command_epoch
+
     async def teleport(self, lat: float, lng: float) -> Coordinate:
         """Instantly move to a coordinate."""
-        return await self._teleport_handler.teleport(lat, lng)
+        self._new_command()
+        return await self._teleport(lat, lng)
 
-    async def _run_handler(self, coro, label: str) -> None:
-        """Run a simulation handler coroutine with uniform cleanup.
+    async def _teleport(self, lat: float, lng: float) -> Coordinate:
+        async with self._command_lock:
+            return await self._teleport_handler.teleport(lat, lng)
+
+    async def _launch(self, label: str, kind: str, args: dict, make_coro) -> None:
+        """Stop whatever is running, start a handler and wait for it."""
+        epoch = self._new_command()
+        async with self._command_lock:
+            if epoch != self._command_epoch:
+                logger.info("%s dropped: a newer command arrived first", label)
+                return
+            if self._resume_snapshot is not None and self._resume_snapshot.get("kind") != kind:
+                self._resume_snapshot = None
+            await self._ensure_stopped()
+            if epoch != self._command_epoch:
+                logger.info("%s dropped: a newer command arrived first", label)
+                return
+            self._stop_event.clear()
+            self._pause_event.set()
+            self._last_sim_kind = kind
+            self._last_sim_args = args
+            task = asyncio.create_task(make_coro())
+            self._active_task = task
+        await self._run_handler(task, label)
+
+    def take_resume_snapshot(self, kind: str) -> dict | None:
+        """The snapshot to continue from, if this run is a resume. Always
+        clears it, so a later run cannot start in the middle of a route."""
+        snap, self._resume_snapshot = self._resume_snapshot, None
+        return snap if snap and snap.get("kind") == kind else None
+
+    async def _run_handler(self, task: asyncio.Task, label: str) -> None:
+        """Wait for a simulation handler with uniform cleanup.
         Any exception or cancellation forces the engine back to IDLE and
         notifies the frontend, preventing UI desync after a crash / drop."""
-        self._active_task = asyncio.create_task(coro)
         try:
-            await self._active_task
+            await task
         except asyncio.CancelledError:
             logger.info("%s cancelled", label)
+        except (ConnectionError, OSError, DeviceLostError):
+            logger.error("%s stopped: the device is unreachable", label)
+            if self._active_task is task and self.state != SimulationState.DISCONNECTED:
+                await self._emit("simulation_error", {
+                    "code": "device_unreachable",
+                    "message": "位置一直無法送到裝置,模擬已停止",
+                })
         except Exception:
             logger.exception("%s failed unexpectedly", label)
         finally:
-            self._active_task = None
-            # Force state back to IDLE if a handler crashed / was cancelled
-            # mid-flight so the UI doesn't stay stuck showing "navigating".
-            if self.state not in (SimulationState.IDLE, SimulationState.DISCONNECTED):
-                self.state = SimulationState.IDLE
-                try:
-                    await self._emit("state_change", {"state": self.state.value})
-                except Exception:
-                    logger.exception("Failed to emit idle state_change after %s", label)
+            # A newer handler may own the engine by now; leave it alone.
+            if self._active_task is task:
+                self._active_task = None
+                # Force state back to IDLE if a handler crashed / was cancelled
+                # mid-flight so the UI doesn't stay stuck showing "navigating".
+                if self.state not in (SimulationState.IDLE, SimulationState.DISCONNECTED):
+                    self.state = SimulationState.IDLE
+                    try:
+                        await self._emit("state_change", {"state": self.state.value})
+                    except Exception:
+                        logger.exception("Failed to emit idle state_change after %s", label)
 
     async def navigate(
         self, dest: Coordinate, mode: MovementMode,
@@ -234,23 +319,19 @@ class SimulationEngine:
         route_engine: str | None = None,
     ) -> None:
         """Navigate from current position to *dest*."""
-        await self._ensure_stopped()
-        self._stop_event.clear()
-        self._pause_event.set()
-        self._last_sim_kind = "navigate"
-        self._last_sim_args = dict(
+        args = dict(
             dest=dest, mode=mode, speed_kmh=speed_kmh,
             speed_min_kmh=speed_min_kmh, speed_max_kmh=speed_max_kmh,
             straight_line=straight_line, route_engine=route_engine,
         )
-        await self._run_handler(
-            self._navigator.navigate_to(
+        await self._launch(
+            "Navigate", "navigate", args,
+            lambda: self._navigator.navigate_to(
                 dest, mode, speed_kmh=speed_kmh,
                 speed_min_kmh=speed_min_kmh, speed_max_kmh=speed_max_kmh,
                 straight_line=straight_line,
                 route_engine=route_engine,
             ),
-            "Navigate",
         )
 
     async def start_loop(
@@ -271,11 +352,7 @@ class SimulationEngine:
         jump_post_delay: float = 4.0,
     ) -> None:
         """Start looping through a closed route."""
-        await self._ensure_stopped()
-        self._stop_event.clear()
-        self._pause_event.set()
-        self._last_sim_kind = "start_loop"
-        self._last_sim_args = dict(
+        args = dict(
             waypoints=waypoints, mode=mode, speed_kmh=speed_kmh,
             speed_min_kmh=speed_min_kmh, speed_max_kmh=speed_max_kmh,
             pause_enabled=pause_enabled, pause_min=pause_min, pause_max=pause_max,
@@ -283,8 +360,9 @@ class SimulationEngine:
             lap_count=lap_count,
             jump_mode=jump_mode, jump_pre_delay=jump_pre_delay, jump_post_delay=jump_post_delay,
         )
-        await self._run_handler(
-            self._looper.start_loop(
+        await self._launch(
+            "Loop", "start_loop", args,
+            lambda: self._looper.start_loop(
                 waypoints, mode, speed_kmh=speed_kmh,
                 speed_min_kmh=speed_min_kmh, speed_max_kmh=speed_max_kmh,
                 pause_enabled=pause_enabled, pause_min=pause_min, pause_max=pause_max,
@@ -292,12 +370,15 @@ class SimulationEngine:
                 lap_count=lap_count,
                 jump_mode=jump_mode, jump_pre_delay=jump_pre_delay, jump_post_delay=jump_post_delay,
             ),
-            "Loop",
         )
 
-    async def joystick_start(self, mode: MovementMode) -> None:
+    async def joystick_start(
+        self, mode: MovementMode, speed_profile: "SpeedProfile | None" = None,
+    ) -> None:
         """Activate joystick mode."""
-        await self._joystick.start(mode)
+        self._new_command()
+        async with self._command_lock:
+            await self._joystick.start(mode, speed_profile)
 
     def joystick_move(self, joystick_input: JoystickInput) -> None:
         """Update the joystick direction/intensity (non-blocking)."""
@@ -329,26 +410,22 @@ class SimulationEngine:
         jump_post_delay: float = 4.0,
     ) -> None:
         """Navigate through waypoints with optional stops."""
-        await self._ensure_stopped()
-        self._stop_event.clear()
-        self._pause_event.set()
-        self._last_sim_kind = "multi_stop"
-        self._last_sim_args = dict(
+        args = dict(
             waypoints=waypoints, mode=mode, stop_duration=stop_duration, loop=loop,
             speed_kmh=speed_kmh, speed_min_kmh=speed_min_kmh, speed_max_kmh=speed_max_kmh,
             pause_enabled=pause_enabled, pause_min=pause_min, pause_max=pause_max,
             straight_line=straight_line, route_engine=route_engine,
             jump_mode=jump_mode, jump_pre_delay=jump_pre_delay, jump_post_delay=jump_post_delay,
         )
-        await self._run_handler(
-            self._multi_stop.start(
+        await self._launch(
+            "Multi-stop", "multi_stop", args,
+            lambda: self._multi_stop.start(
                 waypoints, mode, stop_duration, loop, speed_kmh=speed_kmh,
                 speed_min_kmh=speed_min_kmh, speed_max_kmh=speed_max_kmh,
                 pause_enabled=pause_enabled, pause_min=pause_min, pause_max=pause_max,
                 straight_line=straight_line, route_engine=route_engine,
                 jump_mode=jump_mode, jump_pre_delay=jump_pre_delay, jump_post_delay=jump_post_delay,
             ),
-            "Multi-stop",
         )
 
     async def flower(
@@ -369,26 +446,22 @@ class SimulationEngine:
         route_engine: str | None = None,
     ) -> None:
         """種花模式: circle around each waypoint."""
-        await self._ensure_stopped()
-        self._stop_event.clear()
-        self._pause_event.set()
-        self._last_sim_kind = "flower"
-        self._last_sim_args = dict(
+        args = dict(
             waypoints=waypoints, mode=mode, radius_m=radius_m, segments=segments,
             circles=circles, rounds=rounds, pre_wait=pre_wait, post_wait=post_wait,
             teleport=teleport, speed_kmh=speed_kmh,
             speed_min_kmh=speed_min_kmh, speed_max_kmh=speed_max_kmh,
             straight_line=straight_line, route_engine=route_engine,
         )
-        await self._run_handler(
-            self._flower.start(
+        await self._launch(
+            "Flower", "flower", args,
+            lambda: self._flower.start(
                 waypoints, mode, radius_m=radius_m, segments=segments,
                 circles=circles, rounds=rounds, pre_wait=pre_wait, post_wait=post_wait,
                 teleport=teleport, speed_kmh=speed_kmh,
                 speed_min_kmh=speed_min_kmh, speed_max_kmh=speed_max_kmh,
                 straight_line=straight_line, route_engine=route_engine,
             ),
-            "Flower",
         )
 
     async def random_walk(
@@ -410,15 +483,11 @@ class SimulationEngine:
         forward_turn_deg: float = 35.0,
     ) -> None:
         """Begin a random walk within a radius."""
-        await self._ensure_stopped()
-        self._stop_event.clear()
-        self._pause_event.set()
         # Auto-generate a seed so a newly-joined second device can get the
         # same random destination sequence. (The caller may override.)
         import random as _random
         effective_seed = seed if seed is not None else _random.randint(1, 2**31 - 1)
-        self._last_sim_kind = "random_walk"
-        self._last_sim_args = dict(
+        args = dict(
             center=center, radius_m=radius_m, mode=mode,
             speed_kmh=speed_kmh, speed_min_kmh=speed_min_kmh, speed_max_kmh=speed_max_kmh,
             pause_enabled=pause_enabled, pause_min=pause_min, pause_max=pause_max,
@@ -427,8 +496,9 @@ class SimulationEngine:
             forward_turn_deg=forward_turn_deg,
         )
         seed = effective_seed
-        await self._run_handler(
-            self._random_walk.start(
+        await self._launch(
+            "Random walk", "random_walk", args,
+            lambda: self._random_walk.start(
                 center, radius_m, mode,
                 speed_kmh=speed_kmh,
                 speed_min_kmh=speed_min_kmh, speed_max_kmh=speed_max_kmh,
@@ -438,7 +508,6 @@ class SimulationEngine:
                 center_mode=center_mode, forward_enabled=forward_enabled,
                 forward_turn_deg=forward_turn_deg,
             ),
-            "Random walk",
         )
 
     async def pause(self) -> None:
@@ -476,11 +545,15 @@ class SimulationEngine:
 
     async def restore(self) -> None:
         """Stop everything and clear the simulated location."""
-        await self._restore_handler.restore()
+        self._new_command()
+        async with self._command_lock:
+            await self._restore_handler.restore()
 
     async def goldditto_cycle(self, lat: float, lng: float) -> None:
         """Pikmin-Bloom 拉金盆: teleport to A, then immediately restore."""
-        await self._goldditto_handler.cycle(lat, lng)
+        self._new_command()
+        async with self._command_lock:
+            await self._goldditto_handler.cycle(lat, lng)
 
     async def live_insert_waypoint(
         self, after_index: int, lat: float, lng: float,
@@ -590,9 +663,18 @@ class SimulationEngine:
         # coroutine mid-execution — without this the new sim was
         # being collected and the iPhone never moved past the splice
         # point even though the route polyline had updated.
+        requested = self._command_epoch
+
         async def _splice_and_resume():
             try:
+                if self._command_epoch != requested:
+                    logger.info("live_insert_waypoint: overtaken by a newer command")
+                    return
+                epoch = self._command_epoch + 1  # the number stop() takes
                 await self.stop()
+                if self._command_epoch != epoch:
+                    logger.info("live_insert_waypoint: overtaken by a newer command")
+                    return
                 await self.resume_from_snapshot(snap)
             except Exception:
                 logger.exception("live_insert_waypoint splice/resume failed")
@@ -616,6 +698,38 @@ class SimulationEngine:
         Sets the stop event so the movement loop exits, then waits for
         the active task to finish.
         """
+        self._new_command()
+        self._stop_event.set()
+        self._pause_event.set()
+        if self.state == SimulationState.TELEPORTING:
+            # A teleport has nothing to stop, and waiting for one that hangs
+            # on a dead connection would block the stop button. Starts queued
+            # behind it were just overtaken and drop themselves.
+            return
+        async with self._command_lock:
+            await self.stop_active()
+
+    async def abandon(self) -> None:
+        """The device behind this engine is gone: stop everything at once.
+
+        DISCONNECTED is set before the task is cancelled, so the handler's
+        cleanup does not report "idle" for a device that no longer exists
+        (in group mode that would wipe the route the others still follow).
+        Does not wait for the command lock, which a dead connection may hold.
+        """
+        self._new_command()
+        self.state = SimulationState.DISCONNECTED
+        self._stop_event.set()
+        self._pause_event.set()
+        if self._joystick.is_active:
+            await self._joystick.stop()
+        task = self._active_task
+        if task is not None and not task.done():
+            task.cancel()
+        await self._emit("state_change", {"state": self.state.value})
+
+    async def stop_active(self) -> None:
+        """The body of stop(), for callers that already hold the command lock."""
         self._start_paused = False
         self._stop_event.set()
         self._pause_event.set()  # unblock if paused
@@ -624,16 +738,17 @@ class SimulationEngine:
         if self._joystick.is_active:
             await self._joystick.stop()
 
-        # Cancel and await the active task
-        if self._active_task is not None and not self._active_task.done():
-            self._active_task.cancel()
-            try:
-                await self._active_task
-            except asyncio.CancelledError:
-                pass
+        # Cancel the active task and wait until it is really gone. wait()
+        # does not re-raise the task's own exception.
+        task = self._active_task
+        planning = task is not None and not task.done() and self.state == SimulationState.IDLE
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.wait({task})
+        if self._active_task is task:
             self._active_task = None
 
-        if self.state not in (SimulationState.IDLE, SimulationState.DISCONNECTED):
+        if planning or self.state not in (SimulationState.IDLE, SimulationState.DISCONNECTED):
             self.state = SimulationState.IDLE
             await self._emit("state_change", {"state": self.state.value})
 
@@ -682,6 +797,8 @@ class SimulationEngine:
             "distance_traveled": float(self.distance_traveled),
             "speed_was_applied": bool(self._speed_was_applied),
             "random_walk_count": int(self._random_walk_count),
+            "flower_index": int(self._flower_index),
+            "jump_reached": int(self._jump_reached),
             "paused": paused,
         }
         if self._active_speed_profile:
@@ -710,6 +827,7 @@ class SimulationEngine:
         ``_resume_snapshot`` set so it skips the "from beginning"
         preamble.
         """
+        epoch = self._new_command()
         pos = snap.get("current_pos")
         if pos:
             # Record it before the push: if the connection drops again right
@@ -717,13 +835,16 @@ class SimulationEngine:
             self.current_position = Coordinate(lat=pos[0], lng=pos[1])
             self._position_held = True
             try:
-                await self.teleport(pos[0], pos[1])
+                await self._teleport(pos[0], pos[1])
             except Exception:
                 logger.exception("resume_from_snapshot: initial teleport failed")
                 return
 
         kind = snap.get("kind")
         if not kind:
+            return
+        if epoch != self._command_epoch:
+            logger.info("resume_from_snapshot: dropped, the user gave a newer command")
             return
 
         # Inherit applied-speed flag so the resumed handler honors any
@@ -811,9 +932,20 @@ class SimulationEngine:
     async def _set_position(self, lat: float, lng: float) -> None:
         """Push a coordinate to the device and update internal state."""
         async with self._position_lock:
-            await self.location_service.set(lat, lng)
+            await self.write_location(lat, lng)
             self.current_position = Coordinate(lat=lat, lng=lng)
             self._position_held = True
+
+    async def write_location(self, lat: float, lng: float) -> None:
+        """Send a location and note the outcome. Callers hold _position_lock."""
+        try:
+            await self.location_service.set(lat, lng)
+        except Exception as exc:
+            self.last_write_error = type(exc).__name__
+            raise
+        self.last_write_at = time.time()
+        self.last_write_error = None
+        self.restore_status = None
 
     @property
     def held_position(self) -> Coordinate | None:
@@ -826,7 +958,7 @@ class SimulationEngine:
         async with self._position_lock:
             pos = self.held_position
             if pos is not None:
-                await self.location_service.set(pos.lat, pos.lng)
+                await self.write_location(pos.lat, pos.lng)
 
     def apply_speed(
         self,
@@ -911,7 +1043,6 @@ class SimulationEngine:
         if not (self._speed_was_applied and self._active_speed_profile is not None):
             self._active_speed_profile = dict(speed_profile)
         self._pending_speed_profile = None
-        self._route_push_failed = False
         self.total_segments = max(len(coords) - 1, 0)
 
         # Outer loop: each iteration plans a fresh interpolation of the
@@ -1058,8 +1189,17 @@ class SimulationEngine:
                         break
                 if not pushed:
                     logger.error("Giving up on this route after repeated push failures")
-                    self._route_push_failed = True
-                    break
+                    seg = point.get("seg_idx", 0)
+                    rest = list(planned_coords[seg + 1:]) or [planned_coords[-1]]
+                    if self.current_position is not None:
+                        rest.insert(0, self.current_position)
+                    # A speed applied just now still counts for the retry.
+                    if self._pending_speed_profile is not None:
+                        self._active_speed_profile = self._pending_speed_profile
+                        self._pending_speed_profile = None
+                    self._active_route_coords = []
+                    self._current_speed_mps = 0.0
+                    raise RoutePushFailed(rest)
 
                 # Update tracking
                 self.distance_traveled += step_dist
@@ -1161,7 +1301,7 @@ class SimulationEngine:
                 )
                 if planned_coords:
                     continue  # outer while — build a fresh plan
-            break  # outer while: done (stopped, completed, or push-failure)
+            break  # outer while: done (stopped or completed)
 
         # Safety net: if we exited the route normally and there are still
         # waypoints in this leg's wp_seg_idx that the tick loop didn't
@@ -1196,10 +1336,50 @@ class SimulationEngine:
         self._active_route_coords = []
         self._current_speed_mps = 0.0
 
+    # Same budget as random walk and flower mode: about 30 minutes, enough to
+    # sit out a screen lock or a WiFi blip.
+    _LEG_MAX_RETRIES = 60
+
+    async def travel(self, coords: list[Coordinate], speed_profile: "SpeedProfile") -> None:
+        """Walk one leg, waiting out connection drops.
+
+        Continues from the last position that reached the device, so a drop
+        neither skips part of the leg nor counts it as done. Raises
+        RoutePushFailed when the device stays unreachable. Returns early
+        when a stop is requested, like _move_along_route.
+        """
+        failures = 0
+        while True:
+            before = self.current_position
+            try:
+                await self._move_along_route(coords, speed_profile)
+                return
+            except RoutePushFailed as exc:
+                if self._stop_event.is_set():
+                    return
+                failures = failures + 1 if self.current_position is before else 1
+                if failures >= self._LEG_MAX_RETRIES:
+                    raise
+                coords = exc.remaining
+            backoff = min(5.0 * (2 ** min(failures - 1, 5)), 30.0)
+            logger.warning(
+                "Leg interrupted, retry %d/%d in %.0fs", failures, self._LEG_MAX_RETRIES, backoff,
+            )
+            await self._emit("connection_lost", {
+                "retry": failures,
+                "max_retries": self._LEG_MAX_RETRIES,
+                "next_retry_seconds": backoff,
+            })
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=backoff)
+                return
+            except asyncio.TimeoutError:
+                pass
+
     async def _ensure_stopped(self) -> None:
         """Make sure no movement is active before starting a new one."""
-        if self.state not in (SimulationState.IDLE, SimulationState.DISCONNECTED):
-            await self.stop()
+        if self.busy:
+            await self.stop_active()
         self._stop_event.clear()
         # Fresh session — let the next handler resolve speed from its own
         # request, not from a stale apply_speed from a previous session.

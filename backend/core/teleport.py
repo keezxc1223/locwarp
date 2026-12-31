@@ -25,8 +25,8 @@ class TeleportHandler:
         engine = self.engine
 
         # Stop any active simulation first
-        if engine.state not in (SimulationState.IDLE, SimulationState.DISCONNECTED):
-            await engine.stop()
+        if engine.busy:
+            await engine.stop_active()
 
         engine.state = SimulationState.TELEPORTING
         await engine._emit("state_change", {"state": engine.state.value})

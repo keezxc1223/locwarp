@@ -31,8 +31,17 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+# Files whose contents could neither be read nor copied aside (typically
+# locked by another program at that moment). They still hold the user's data,
+# so nothing may be written over them until a copy exists.
+_unsaved_originals: set[Path] = set()
 
-def _backup_corrupt(path: Path, reason: str) -> None:
+
+class StorageError(OSError):
+    """A change could not be written to disk."""
+
+
+def backup_file(path: Path, reason: str) -> bool:
     """Copy the current file contents to ``<name>.bak-<UTC timestamp>``.
 
     Best-effort: if the backup itself fails (disk full, permission
@@ -45,14 +54,18 @@ def _backup_corrupt(path: Path, reason: str) -> None:
         backup = path.with_suffix(path.suffix + f".bak-{ts}")
         backup.write_bytes(path.read_bytes())
         logger.error(
-            "failed to read %s (%s); backed up corrupt file to %s and starting empty",
+            "problem reading %s (%s); original kept as %s",
             path.name, reason, backup.name,
         )
+        _unsaved_originals.discard(path)
+        return True
     except Exception:
         logger.error(
-            "failed to read %s (%s) AND could not back it up; starting empty",
+            "problem reading %s (%s) AND could not back it up; it will not be overwritten",
             path.name, reason,
         )
+        _unsaved_originals.add(path)
+        return False
 
 
 def safe_load_json(path: Path) -> Any:
@@ -66,8 +79,26 @@ def safe_load_json(path: Path) -> Any:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except Exception as exc:
-        _backup_corrupt(path, str(exc))
+        backup_file(path, str(exc))
         return None
+
+
+def salvage(path: Path, data: Any, key: str, model) -> list:
+    """The valid entries of ``data[key]`` as *model* instances. One bad entry
+    must not cost the user all the others; the file is copied aside first
+    when anything has to be left out. *path* None: nothing to copy."""
+    items = data.get(key) if isinstance(data, dict) else None
+    good, bad = [], 0
+    for item in items if isinstance(items, list) else []:
+        try:
+            good.append(model.model_validate(item))
+        except Exception as exc:
+            bad += 1
+            logger.warning("Skipped an unreadable entry in %s: %s", key, type(exc).__name__)
+    malformed = not isinstance(data, dict) or (items is not None and not isinstance(items, list))
+    if path is not None and (bad or malformed):
+        backup_file(path, f"{bad} unreadable entries in '{key}'")
+    return good
 
 
 def safe_write_json(path: Path, payload: Any, *, indent: int = 2) -> bool:
@@ -77,6 +108,8 @@ def safe_write_json(path: Path, payload: Any, *, indent: int = 2) -> bool:
     the real file. Returns ``True`` on success, ``False`` on failure
     (callers that care can react, most don't).
     """
+    if path in _unsaved_originals and path.exists() and not backup_file(path, "before overwriting"):
+        return False
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         body = json.dumps(payload, ensure_ascii=False, indent=indent)

@@ -8,6 +8,7 @@ import random
 
 from models.schemas import Coordinate, MovementMode, SimulationState
 from config import resolve_speed_profile
+from services.interpolator import lng_delta
 
 logger = logging.getLogger(__name__)
 
@@ -95,8 +96,7 @@ class MultiStopNavigator:
         # Resume support: when this engine is taking over from a peer
         # that just disconnected, jump straight to the leg they were on
         # so the iPhone doesn't visibly walk back to waypoints[0] first.
-        resume_snap = engine._resume_snapshot if engine._resume_snapshot and engine._resume_snapshot.get("kind") == "multi_stop" else None
-        engine._resume_snapshot = None
+        resume_snap = engine.take_resume_snapshot("multi_stop")
 
         engine.state = SimulationState.MULTI_STOP
         engine.total_segments = len(waypoints) - 1
@@ -160,7 +160,7 @@ class MultiStopNavigator:
                 )
                 coords = [Coordinate(lat=pt[0], lng=pt[1]) for pt in route_data["coords"]]
                 if len(coords) >= 2:
-                    await engine._move_along_route(coords, _pick_profile())
+                    await engine.travel(coords, _pick_profile())
                     if engine._stop_event.is_set():
                         return
 
@@ -235,7 +235,7 @@ class MultiStopNavigator:
                 engine._route_offset_remaining = future_legs
 
                 if len(coords) >= 2:
-                    await engine._move_along_route(coords, _pick_profile())
+                    await engine.travel(coords, _pick_profile())
 
                 completed_distance += leg_distance
                 engine._route_offset_remaining = 0.0
@@ -304,7 +304,7 @@ class MultiStopNavigator:
         """Rough distance in meters (good enough for threshold checks)."""
         import math
         dlat = math.radians(b.lat - a.lat)
-        dlng = math.radians(b.lng - a.lng) * math.cos(math.radians(a.lat))
+        dlng = math.radians(lng_delta(a.lng, b.lng)) * math.cos(math.radians(a.lat))
         return 6_371_000 * math.sqrt(dlat ** 2 + dlng ** 2)
 
 
@@ -374,6 +374,13 @@ async def jump_wait(engine, seconds: float, *, source: str) -> bool:
             await engine._emit("pause_countdown_end", {"source": source})
 
 
+def jump_resume_index(snap: dict | None, count: int) -> int:
+    """First stop still to visit when a jump run resumes. """
+    if not snap:
+        return 0
+    return max(0, min(int(snap.get("jump_reached", 0)), count))
+
+
 async def _run_jump_multistop(
     engine,
     waypoints: list[Coordinate],
@@ -387,14 +394,16 @@ async def _run_jump_multistop(
     *loop* is True, repeats from the first stop after reaching the last.
     Stops cleanly when ``engine._stop_event`` is set; pause freezes both
     delays."""
+    snap = engine.take_resume_snapshot("multi_stop")
+    first = jump_resume_index(snap, len(waypoints))
     engine.state = SimulationState.MULTI_STOP
     engine.total_segments = len(waypoints)
-    engine.lap_count = 0
+    engine.lap_count = int(snap.get("lap_count", 0)) if snap else 0
     engine.segment_index = 0
     engine.distance_traveled = 0.0
     engine.distance_remaining = 0.0
     engine._user_waypoints = list(waypoints)
-    engine._user_waypoint_next = 1 if len(waypoints) > 1 else 0
+    engine._user_waypoint_next = first if snap else (1 if len(waypoints) > 1 else 0)
 
     await engine._emit("route_path", {
         "coords": [{"lat": wp.lat, "lng": wp.lng} for wp in waypoints],
@@ -413,7 +422,11 @@ async def _run_jump_multistop(
 
     running = True
     while running and not engine._stop_event.is_set():
+        start_at, first = first, 0
+        engine._jump_reached = start_at
         for i, wp in enumerate(waypoints):
+            if i < start_at:
+                continue
             if engine._stop_event.is_set():
                 break
             if await jump_wait(engine, pre_delay, source="multi_stop"):
@@ -423,6 +436,7 @@ async def _run_jump_multistop(
             await engine._set_position(wp.lat, wp.lng)
             engine.segment_index = i
             engine._user_waypoint_next = min(i + 1, len(waypoints))
+            engine._jump_reached = i + 1
             await engine._emit("position_update", {
                 "lat": wp.lat, "lng": wp.lng,
                 "speed_mps": 0.0,

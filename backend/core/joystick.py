@@ -32,8 +32,9 @@ class JoystickHandler:
         self._task: asyncio.Task | None = None
         self._current_input = JoystickInput(direction=0, intensity=0)
 
-    async def start(self, mode: MovementMode) -> None:
-        """Activate joystick mode with the given movement speed profile."""
+    async def start(self, mode: MovementMode, speed_profile: dict | None = None) -> None:
+        """Activate joystick mode. *speed_profile* overrides the mode's
+        preset. The caller holds the engine's command lock."""
         engine = self.engine
 
         if engine.current_position is None:
@@ -42,11 +43,11 @@ class JoystickHandler:
             )
 
         # Stop any running simulation first
-        if engine.state not in (SimulationState.IDLE, SimulationState.DISCONNECTED):
-            await engine.stop()
+        if engine.busy:
+            await engine.stop_active()
 
         profile_name = mode.value
-        self.speed_profile = SPEED_PROFILES[profile_name]
+        self.speed_profile = dict(speed_profile or SPEED_PROFILES[profile_name])
         self.is_active = True
         self._current_input = JoystickInput(direction=0, intensity=0)
 
@@ -72,6 +73,7 @@ class JoystickHandler:
         computes a new position, and pushes it to the device.
         """
         engine = self.engine
+        failed = False
 
         try:
             while self.is_active and not engine._stop_event.is_set():
@@ -130,8 +132,18 @@ class JoystickHandler:
             pass
         except Exception:
             logger.exception("Joystick loop error")
+            failed = True
         finally:
             self.is_active = False
+        if failed and engine.state in (SimulationState.JOYSTICK, SimulationState.PAUSED):
+            # Otherwise the UI keeps showing an active joystick that no
+            # longer moves anything.
+            engine.state = SimulationState.IDLE
+            await engine._emit("simulation_error", {
+                "code": "device_unreachable",
+                "message": "位置一直無法送到裝置,模擬已停止",
+            })
+            await engine._emit("state_change", {"state": engine.state.value})
 
     async def stop(self) -> None:
         """Deactivate joystick mode."""

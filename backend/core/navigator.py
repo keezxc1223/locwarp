@@ -39,6 +39,10 @@ class Navigator:
                 "Cannot navigate: no current position. Teleport first."
             )
 
+        # The route is planned from the current position anyway, so a resume
+        # needs nothing else from the snapshot.
+        engine.take_resume_snapshot("navigate")
+
         start = engine.current_position
         profile_name = mode.value  # "walking" | "running" | "driving"
         speed_profile = resolve_speed_profile(
@@ -90,7 +94,7 @@ class Navigator:
         engine._user_waypoint_next = 1
 
         # Delegate to the core movement loop
-        await engine._move_along_route(coords, speed_profile)
+        await engine.travel(coords, speed_profile)
 
         # Navigation complete
         if engine.state == SimulationState.NAVIGATING:

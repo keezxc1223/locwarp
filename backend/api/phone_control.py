@@ -8,7 +8,8 @@ Auth model:
     page POSTs the PIN to `/api/phone/auth` to receive the token in
     JSON. The token is stored in localStorage for subsequent reloads.
   * Every action endpoint requires the token via `X-LocWarp-Token`
-    header or `?t=` query param.
+    header. It stops working after 12 hours without use, and at once on
+    `/rotate`.
   * `/api/phone/info` and `/api/phone/rotate` are localhost-only so the
     desktop UI can fetch the URL / PIN without exposing them to LAN.
 
@@ -30,6 +31,8 @@ from fastapi import APIRouter, HTTPException, Request, Header
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
+from services.tasks import spawn
+
 logger = logging.getLogger("locwarp.phone")
 
 router = APIRouter(tags=["phone"])
@@ -38,30 +41,50 @@ router = APIRouter(tags=["phone"])
 # ── Auth state ───────────────────────────────────────────────
 
 
+_TOKEN_IDLE_SECONDS = 12 * 3600.0
+
+
 class _PhoneAuth:
     def __init__(self) -> None:
         self.token: str = secrets.token_hex(16)  # 32 hex chars
         self.pin: str = f"{secrets.randbelow(1_000_000):06d}"
-        self.created_at: float = time.monotonic()
+        self.last_used: float = time.monotonic()
 
     def rotate(self) -> None:
         self.token = secrets.token_hex(16)
         self.pin = f"{secrets.randbelow(1_000_000):06d}"
-        self.created_at = time.monotonic()
+        self.last_used = time.monotonic()
+
+    def issue(self) -> str:
+        """The token for a phone that just entered the PIN."""
+        self._expire()
+        self.last_used = time.monotonic()
+        return self.token
+
+    def accepts(self, token: str | None) -> bool:
+        self._expire()
+        if not token or not secrets.compare_digest(token.encode(), self.token.encode()):
+            return False
+        self.last_used = time.monotonic()
+        return True
+
+    def _expire(self) -> None:
+        if time.monotonic() - self.last_used > _TOKEN_IDLE_SECONDS:
+            self.token = secrets.token_hex(16)
 
 
 _auth = _PhoneAuth()
 
 
 def _check_token(token: str | None) -> None:
-    if not token or not secrets.compare_digest(token, _auth.token):
+    if not _auth.accepts(token):
         raise HTTPException(status_code=401, detail={"code": "phone_auth_required",
                                                      "message": "Invalid or missing token"})
 
 
 def _resolve_token(request: Request, header_token: str | None, query_token: str | None) -> str | None:
-    """Pick the token from header / query — header wins to keep a clean URL bar."""
-    return header_token or query_token
+    """Header only: a token in the URL ends up in logs and history."""
+    return header_token
 
 
 def _is_localhost(request: Request) -> bool:
@@ -89,113 +112,6 @@ def _last_phone_hit_seconds_ago() -> float | None:
     if _last_phone_hit_ts <= 0:
         return None
     return max(0.0, time.monotonic() - _last_phone_hit_ts)
-
-
-# ── Windows Firewall helpers ─────────────────────────────────
-
-
-_RULE_NAME = "LocWarp Phone Control"
-# Names Windows Defender auto-assigns to Block rules when the user clicks
-# "Cancel" on the first-bind dialog. These rules are program-bound (no
-# localport filter) so the port-scoped Block sweep below won't catch them
-# — we delete them by name instead. backend exe is built by PyInstaller as
-# `locwarp-backend.exe`; frontend is the Electron `LocWarp.exe`.
-_AUTO_BLOCK_NAMES = ("locwarp-backend", "LocWarp")
-
-
-def _firewall_add_rule(port: int) -> tuple[bool, str]:
-    """Add an inbound TCP allow rule for `port`. Before adding, sweeps
-    away any pre-existing Block rules that would shadow the Allow:
-
-      * Block rules on the same TCP port (any name)
-      * Defender-auto Block rules named after the LocWarp executables
-        (created when the user clicks Cancel on the first-bind dialog
-         — these are program-bound with no localport, and Block always
-         wins over Allow on the same profile)
-
-    Then dedupes: if our Allow rule already exists, returns success
-    instead of appending an identical row (older versions accumulated
-    one extra row per button click).
-
-    Requires LocWarp to be running elevated; the installer requests
-    admin via the `requireAdministrator` manifest so the bundled exe
-    normally has it."""
-    import platform
-    if platform.system() != "Windows":
-        return False, "Windows-only"
-    import subprocess
-    # netsh on TC Windows outputs UTF-8 (Chinese headers like "規則名稱:"),
-    # but Python's text mode defaults to cp950 there and dies on the first
-    # multi-byte char with UnicodeDecodeError in the stdout reader thread,
-    # silently leaving proc.stdout = "". That made the dedupe check below
-    # always say "rule not found" → every button click appended another
-    # row. Force UTF-8 + replace so dedupe + error-message matching work
-    # regardless of system locale.
-    netsh_kwargs = {
-        "capture_output": True,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
-        "timeout": 4.0,
-        "creationflags": 0x08000000,  # CREATE_NO_WINDOW
-    }
-
-    # 1) Sweep Block rules scoped to our TCP port (any name).
-    try:
-        subprocess.run(
-            ["netsh", "advfirewall", "firewall", "delete", "rule",
-             "name=all", "dir=in", "action=block",
-             "protocol=TCP", f"localport={port}"],
-            **netsh_kwargs,
-        )
-    except Exception:
-        logger.debug("port-scoped block sweep failed", exc_info=True)
-
-    # 2) Sweep Defender-auto Block rules by program name (no port filter
-    #    because those rules are program-bound, not port-bound).
-    for auto_name in _AUTO_BLOCK_NAMES:
-        try:
-            subprocess.run(
-                ["netsh", "advfirewall", "firewall", "delete", "rule",
-                 f"name={auto_name}", "dir=in", "action=block"],
-                **netsh_kwargs,
-            )
-        except Exception:
-            logger.debug("auto-name block sweep failed for %s", auto_name, exc_info=True)
-
-    # 3) Skip add if our Allow rule already exists.
-    try:
-        proc = subprocess.run(
-            ["netsh", "advfirewall", "firewall", "show", "rule",
-             f"name={_RULE_NAME}"],
-            **netsh_kwargs,
-        )
-        if proc.returncode == 0 and _RULE_NAME in (proc.stdout or ""):
-            return True, "rule already exists"
-    except Exception:
-        logger.debug("existing-rule check failed", exc_info=True)
-
-    # 4) Add the Allow rule.
-    try:
-        proc = subprocess.run(
-            [
-                "netsh", "advfirewall", "firewall", "add", "rule",
-                f"name={_RULE_NAME}",
-                "dir=in", "action=allow",
-                "protocol=TCP", f"localport={port}",
-                "profile=private,public",
-            ],
-            **netsh_kwargs,
-        )
-        if proc.returncode == 0:
-            return True, "rule added"
-        msg = (proc.stderr or proc.stdout or "").strip()
-        if "需要" in msg or "elevated" in msg.lower() or "admin" in msg.lower():
-            return False, "需以系統管理員身分執行 LocWarp"
-        return False, msg or f"netsh exit code {proc.returncode}"
-    except Exception as e:
-        logger.exception("firewall add rule failed")
-        return False, str(e)
 
 
 # ── LAN discovery ────────────────────────────────────────────
@@ -492,7 +408,11 @@ async def phone_firewall_repair(request: Request):
     if not _is_localhost(request):
         raise HTTPException(status_code=403, detail="Localhost only")
     from config import API_PORT
-    ok, msg = _firewall_add_rule(API_PORT)
+    import asyncio
+    from services import firewall
+    ok, msg = await asyncio.to_thread(firewall.allow_phone, API_PORT)
+    if msg == "need_admin":
+        msg = "需以系統管理員身分執行 LocWarp"
     return {"ok": ok, "message": msg}
 
 
@@ -565,11 +485,11 @@ async def phone_auth(req: _AuthRequest, request: Request):
             detail={"code": "pin_locked", "message": "Too many wrong PINs", "retry_after": int(wait) + 1},
             headers={"Retry-After": str(int(wait) + 1)},
         )
-    if not secrets.compare_digest(req.pin, _auth.pin):
+    if not secrets.compare_digest(req.pin.encode(), _auth.pin.encode()):
         _pin_record_failure(ip, now)
         raise HTTPException(status_code=401, detail={"code": "bad_pin", "message": "Invalid PIN"})
     _pin_ip_state.pop(ip, None)
-    return {"token": _auth.token}
+    return {"token": _auth.issue()}
 
 
 # ── Phone-side action endpoints (token required) ─────────────
@@ -600,11 +520,10 @@ def _all_engines():
     return list(app_state.simulation_engines.values())
 
 
-async def _fanout(action_name: str, fn):
-    """Run `fn(engine)` on every connected engine concurrently. Logs
-    per-engine failures but doesn't bubble them up unless every engine
-    failed — that way unplugging one device mid-action still lets the
-    other device complete the action."""
+async def _fanout(action_name: str, fn) -> dict:
+    """Run `fn(engine)` on every connected engine concurrently. One failing
+    device does not stop the others, but the result says how many failed so
+    the phone can tell the user. Raises when every device failed."""
     import asyncio
     engines = _all_engines()
     results = await asyncio.gather(
@@ -621,6 +540,7 @@ async def _fanout(action_name: str, fn):
         raise HTTPException(status_code=500, detail=str(first))
     if fails:
         logger.warning("phone %s: %d/%d engines failed", action_name, len(fails), len(results))
+    return {"failed": len(fails), "total": len(results)}
 
 
 @router.get("/api/phone/status")
@@ -705,9 +625,9 @@ async def phone_teleport(
     device mode this is just one engine; in dual-device group mode both
     iPhones move together, matching the desktop UI's behaviour."""
     _check_token(_resolve_token(request, x_locwarp_token, t))
-    await _fanout("teleport", lambda e: e.teleport(body.lat, body.lng))
+    result = await _fanout("teleport", lambda e: e.teleport(body.lat, body.lng))
     _push_recent(body.lat, body.lng, "teleport", body.name)
-    return {"status": "ok", "lat": body.lat, "lng": body.lng}
+    return {"status": "ok", "lat": body.lat, "lng": body.lng, **result}
 
 
 @router.post("/api/phone/stop")
@@ -717,8 +637,7 @@ async def phone_stop(
     t: str | None = None,
 ):
     _check_token(_resolve_token(request, x_locwarp_token, t))
-    await _fanout("stop", lambda e: e.stop())
-    return {"status": "stopped"}
+    return {"status": "stopped", **await _fanout("stop", lambda e: e.stop())}
 
 
 @router.post("/api/phone/restore")
@@ -728,8 +647,7 @@ async def phone_restore(
     t: str | None = None,
 ):
     _check_token(_resolve_token(request, x_locwarp_token, t))
-    await _fanout("restore", lambda e: e.restore())
-    return {"status": "restored"}
+    return {"status": "restored", **await _fanout("restore", lambda e: e.restore())}
 
 
 @router.post("/api/phone/navigate")
@@ -769,7 +687,7 @@ async def phone_navigate(
     for e in engines:
         if e.current_position is None:
             continue
-        asyncio.create_task(e.navigate(dest, mode, speed_kmh=body.speed_kmh,
+        spawn(e.navigate(dest, mode, speed_kmh=body.speed_kmh,
                                        straight_line=body.straight_line))
     _push_recent(body.lat, body.lng, "navigate", body.name)
     return {
@@ -923,7 +841,6 @@ async def phone_route_start(
             "code": "route_too_short", "message": "這條路線少於 2 個點,無法執行",
         })
     engines = _all_engines()
-    from api.location import _spawn
     from models.schemas import Coordinate, MovementMode
     try:
         mode = MovementMode(body.mode)
@@ -943,14 +860,14 @@ async def phone_route_start(
         wps = [Coordinate(lat=w.lat, lng=w.lng) for w in route.waypoints]
         if body.flower is not None:
             f = body.flower
-            _spawn(e.flower(wps, mode, radius_m=f.radius_m, circles=f.circles, rounds=f.rounds,
+            spawn(e.flower(wps, mode, radius_m=f.radius_m, circles=f.circles, rounds=f.rounds,
                             teleport=f.teleport, speed_kmh=body.speed_kmh,
                             straight_line=body.straight_line))
         elif body.loop:
-            _spawn(e.start_loop(wps, mode, speed_kmh=body.speed_kmh, pause_enabled=False,
+            spawn(e.start_loop(wps, mode, speed_kmh=body.speed_kmh, pause_enabled=False,
                                 straight_line=body.straight_line))
         else:
-            _spawn(e.multi_stop(wps, mode, 0, False, speed_kmh=body.speed_kmh, pause_enabled=False,
+            spawn(e.multi_stop(wps, mode, 0, False, speed_kmh=body.speed_kmh, pause_enabled=False,
                                 straight_line=body.straight_line))
     return {"status": "started", "name": route.name, "waypoints": len(route.waypoints),
             "loop": body.loop, "flower": body.flower is not None, "mode": mode.value}
@@ -985,7 +902,6 @@ async def phone_random_walk(
             "code": "no_position",
             "message": "尚未有虛擬位置,請先瞬移或飛座標",
         })
-    from api.location import _spawn
     from models.schemas import Coordinate, MovementMode
     try:
         mode = MovementMode(body.mode)
@@ -1002,7 +918,7 @@ async def phone_random_walk(
     # stay together, as the desktop does in group mode.
     seed = secrets.randbelow(2 ** 31)
     for e in engines:
-        _spawn(e.random_walk(center, body.radius_m, mode, speed_kmh=body.speed_kmh,
+        spawn(e.random_walk(center, body.radius_m, mode, speed_kmh=body.speed_kmh,
                              pause_enabled=False, seed=seed,
                              straight_line=body.straight_line))
     return {"status": "started", "radius_m": body.radius_m, "mode": mode.value}

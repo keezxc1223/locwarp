@@ -3,6 +3,7 @@ import L from 'leaflet';
 import {
   PipiApiError,
   pipiClearCookie,
+  pipiResumeSync,
   pipiItems,
   pipiSetCookie,
   pipiStatus,
@@ -193,7 +194,7 @@ export function usePipiMushroomLayer({
   // effect and null whenever no layer is up; the fetch loop calls it.
   const reselectRef = useRef<(() => void) | null>(null);
 
-  const [cookieInfo, setCookieInfo] = useState<Pick<PipiStatusResponse, 'source' | 'updated_at' | 'logged_in'>>({
+  const [cookieInfo, setCookieInfo] = useState<Pick<PipiStatusResponse, 'source' | 'updated_at' | 'logged_in' | 'sync_paused'>>({
     source: null, updated_at: null, logged_in: null,
   });
   const loggedInRef = useRef<boolean | null | undefined>(undefined);
@@ -203,7 +204,7 @@ export function usePipiMushroomLayer({
 
   const applyStatus = useCallback((r: PipiStatusResponse) => {
     setConfigured(r.configured);
-    setCookieInfo({ source: r.source, updated_at: r.updated_at, logged_in: r.logged_in ?? null });
+    setCookieInfo({ source: r.source, updated_at: r.updated_at, logged_in: r.logged_in ?? null, sync_paused: r.sync_paused });
     const prev = cookieStampRef.current;
     cookieStampRef.current = r.updated_at;
     // The login came back without a new cookie (the backend's own check
@@ -553,8 +554,13 @@ export function usePipiMushroomLayer({
     await pipiClearCookie();
     cookieStampRef.current = null;
     setConfigured(false);
-    setCookieInfo({ source: null, updated_at: null });
+    setCookieInfo({ source: null, updated_at: null, sync_paused: true });
   }, []);
 
-  return { status, configured, cookieInfo, facets, refresh, saveCookie, clearCookie };
+  const resumeSync = useCallback(async () => {
+    await pipiResumeSync();
+    setCookieInfo((c) => ({ ...c, sync_paused: false }));
+  }, []);
+
+  return { status, configured, cookieInfo, facets, refresh, saveCookie, clearCookie, resumeSync };
 }

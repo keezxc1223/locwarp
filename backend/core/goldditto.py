@@ -10,8 +10,6 @@ from __future__ import annotations
 
 import logging
 
-from models.schemas import SimulationState
-
 logger = logging.getLogger(__name__)
 
 
@@ -26,10 +24,10 @@ class GoldDittoHandler:
         # coordinate to the device directly and leave engine.current_position
         # untouched. iPhone GPS still flips to A; only the desktop camera
         # stays put.
-        if self.engine.state not in (SimulationState.IDLE, SimulationState.DISCONNECTED):
-            await self.engine.stop()
+        if self.engine.busy:
+            await self.engine.stop_active()
         async with self.engine._position_lock:
-            await self.engine.location_service.set(lat, lng)
+            await self.engine.write_location(lat, lng)
             # The old position no longer applies; keep the WiFi keepalive from
             # sending it between here and the restore below.
             self.engine._position_held = False
@@ -38,6 +36,6 @@ class GoldDittoHandler:
             "lat": lat,
             "lng": lng,
         })
-        await self.engine.restore()
+        await self.engine._restore_handler.restore()
         await self.engine._emit("goldditto_cycle", {"phase": "restored"})
         logger.info("Gold Ditto cycle done at (%.6f, %.6f)", lat, lng)

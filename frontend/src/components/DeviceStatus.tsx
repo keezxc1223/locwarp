@@ -4,6 +4,7 @@ import { wifiTunnelDiscover, wifiTunnelFindPort, wifiRepair, wifiKeepaliveGet, w
 import { useT } from '../i18n';
 import WifiDiagnoseDialog from './WifiDiagnoseDialog';
 import PairedDevicesDialog from './PairedDevicesDialog';
+import DeviceActivityPanel from './DeviceActivityPanel';
 import {
   readSavedIps, removeSavedIp as removeSavedIpEntry, removeSavedIpsForUdid, entryPrefix,
   type SavedTunnelIp,
@@ -103,6 +104,10 @@ const DeviceStatus: React.FC<DeviceStatusProps> = ({
   // connect by useDevice.startWifiTunnel.
   const savedNameByUdid: Record<string, string> = {};
   savedIps.forEach((e: any) => { if (e && e.udid && e.name) savedNameByUdid[e.udid] = e.name; });
+  const knownNames: Record<string, string> = {
+    ...savedNameByUdid,
+    ...Object.fromEntries(devices.filter((d) => d.name).map((d) => [d.id, d.name])),
+  };
   // Auto-attempt the saved IP/port on app launch. Default ON so users who
   // previously connected over WiFi don't have to re-click on every cold
   // start — App.tsx reads this flag once after the WS handshake settles.
@@ -431,6 +436,7 @@ const DeviceStatus: React.FC<DeviceStatusProps> = ({
           {wifiScanMsg.text}
         </div>
       )}
+      <DeviceActivityPanel names={knownNames} />
       <button
         className="action-btn"
         onClick={() => setShowPaired(true)}
@@ -441,10 +447,7 @@ const DeviceStatus: React.FC<DeviceStatusProps> = ({
       {showPaired && (
         <PairedDevicesDialog
           onClose={() => setShowPaired(false)}
-          knownNames={{
-            ...savedNameByUdid,
-            ...Object.fromEntries(devices.filter((d) => d.name).map((d) => [d.id, d.name])),
-          }}
+          knownNames={knownNames}
           onUnpaired={(udid) => {
             setSavedIps(removeSavedIpsForUdid(udid));
             if (onTogglePin && pinnedUdids.includes(udid)) onTogglePin(udid);

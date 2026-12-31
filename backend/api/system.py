@@ -7,6 +7,8 @@ import sys
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
+from fastapi.responses import Response
+from pydantic import BaseModel, Field
 
 router = APIRouter(prefix="/api/system", tags=["system"])
 
@@ -74,3 +76,40 @@ async def open_log_folder():
         raise HTTPException(status_code=500, detail={"code": "open_log_failed",
                                                      "message": f"無法開啟資料夾:{exc}"})
     return {"status": "opened", "path": str(log_dir)}
+
+
+class DiagnosticsRequest(BaseModel):
+    # Facts only the desktop window knows. Unknown fields are dropped.
+    electron: str = Field(default="", max_length=40)
+    render_mode: str = Field(default="", max_length=20)
+    language: str = Field(default="", max_length=20)
+
+
+@router.post("/diagnostics")
+async def export_diagnostics(req: DiagnosticsRequest):
+    """The redacted diagnostic report as a ZIP download."""
+    import asyncio
+    from datetime import datetime
+    from main import app_state
+    from services.diagnostics import build_report
+    try:
+        data = await asyncio.to_thread(
+            build_report, app_state, req.model_dump(), Path.home() / ".locwarp" / "logs")
+    except Exception as exc:
+        logger.exception("Building the diagnostic report failed")
+        raise HTTPException(status_code=500, detail={
+            "code": "diagnostics_failed", "message": f"無法產生診斷報告:{exc}"})
+    name = f"locwarp-diagnostics-{datetime.now():%Y%m%d-%H%M%S}.zip"
+    return Response(content=data, media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+@router.post("/shutdown")
+async def shutdown():
+    """Ask the backend to exit cleanly: settings saved, devices released."""
+    from main import app_state
+    if app_state.server is None:
+        raise HTTPException(status_code=409, detail={
+            "code": "shutdown_unavailable", "message": "Not running as a server process"})
+    app_state.server.should_exit = True
+    return {"status": "stopping"}

@@ -236,6 +236,9 @@ function TransportButtons({
 
 const DEVICE_COLORS = DEVICE_LETTERS.map((l) => DEVICE_SLOT_COLORS[l]);
 
+// Goes into marker HTML, so anything but two letters is dropped.
+const isCountryCode = (s?: string): boolean => /^[a-z]{2}$/i.test(s ?? '');
+
 function escapeHtml(s: string): string {
   return s
     .replace(/&/g, '&amp;')
@@ -738,7 +741,7 @@ const MapView: React.FC<MapViewProps> = ({
     // OSM Standard (Mapnik). Uses a/b/c subdomains to parallelise fetches.
     // electron/main.js rewrites the User-Agent for these hosts so tile.osm.org
     // does not reject the default Chromium UA with HTTP 418.
-    const osmLayer = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    const osmLayer = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
       ...baseOpts,
       subdomains: 'abc', maxZoom: 19,
       attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
@@ -1343,7 +1346,7 @@ const MapView: React.FC<MapViewProps> = ({
 
         if (!isCluster) {
           const bm = bookmarkPins![f.properties.idx as number];
-          const flagHtml = bm.country_code
+          const flagHtml = isCountryCode(bm.country_code)
             ? `<img src="https://flagcdn.com/w20/${bm.country_code}.png" style="width:18px;height:12px;border-radius:2px;flex-shrink:0;display:inline-block;vertical-align:middle;" alt="" />`
             : '';
           // Design 5 — Neon glass bubble. Frosted capsule with purple glow,
@@ -1440,15 +1443,13 @@ const MapView: React.FC<MapViewProps> = ({
             const leaves = index.getLeaves(clusterId, count) as any[];
             const listHtml = leaves.map((leaf) => {
               const bm = bookmarkPins![leaf.properties.idx as number];
-              const flag = bm.country_code
+              const flag = isCountryCode(bm.country_code)
                 ? `<img src="https://flagcdn.com/w20/${bm.country_code}.png" style="width:14px;height:10px;border-radius:1px;vertical-align:middle;margin-right:6px;" />`
                 : '';
               return `<div
                 class="bm-cluster-row"
                 data-lat="${bm.lat}" data-lng="${bm.lng}"
                 style="display:flex;align-items:center;gap:4px;padding:6px 8px;cursor:pointer;border-radius:4px;color:#e8e8ea;font-size:12px;transition:background 0.1s;"
-                onmouseenter="this.style.background='rgba(255,255,255,0.08)'"
-                onmouseleave="this.style.background='transparent'"
               >${flag}<span style="flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(bm.name)}</span></div>`;
             }).join('');
             const popup = L.popup({
@@ -2272,6 +2273,7 @@ const MapView: React.FC<MapViewProps> = ({
           onRefresh={pipi.refresh}
           onSaveCookie={pipi.saveCookie}
           onClearCookie={pipi.clearCookie}
+          onResumeSync={pipi.resumeSync}
           onClose={() => setPipiPanelOpen(false)}
           t={t}
         />

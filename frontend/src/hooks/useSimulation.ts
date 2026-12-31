@@ -109,7 +109,16 @@ export function summarizeResults<T>(
   return { ok, failed }
 }
 
-export function useSimulation(subscribe?: WsSubscribe, primaryUdid?: string | null) {
+const STATE_MODE: Record<string, SimMode> = {
+  navigating: SimMode.Navigate,
+  looping: SimMode.Loop,
+  multi_stop: SimMode.Loop,
+  joystick: SimMode.Joystick,
+  random_walk: SimMode.RandomWalk,
+  flower: SimMode.Flower,
+}
+
+export function useSimulation(subscribe?: WsSubscribe, primaryUdid?: string | null, connected = false) {
   // In dual-device mode every position_update carries a udid. Without a
   // filter, the legacy single-device setters below run for BOTH devices
   // and the global currentPosition ping-pongs between each device's
@@ -478,6 +487,16 @@ export function useSimulation(subscribe?: WsSubscribe, primaryUdid?: string | nu
     // Untagged events still flow through (used by legacy test paths).
     const msgUdid: string | undefined = wsMessage.data?.udid
     const primary = primaryUdidRef.current
+    // Failures are worth showing for every device of a group.
+    if (wsMessage.type === 'restore_failed') {
+      setError(api.formatError({ code: 'restore_failed' }, 'Restore failed'))
+      return
+    }
+    if (wsMessage.type === 'simulation_error') {
+      const d = wsMessage.data
+      setError(api.formatError(d, d?.message ?? 'Simulation error'))
+      return
+    }
     if (primary && msgUdid && msgUdid !== primary) {
       return
     }
@@ -682,10 +701,6 @@ export function useSimulation(subscribe?: WsSubscribe, primaryUdid?: string | nu
         }
         break
       }
-      case 'simulation_error': {
-        setError(wsMessage.data?.message ?? 'Simulation error')
-        break
-      }
     }
     })
   }, [subscribe, updateRuntime])
@@ -865,14 +880,15 @@ export function useSimulation(subscribe?: WsSubscribe, primaryUdid?: string | nu
     setError(null)
     try {
       _setMode(SimMode.Joystick)
-      const res = await api.joystickStart(moveMode)
+      const res = await api.joystickStart(moveMode, { speed_kmh: customSpeedKmh, speed_min_kmh: speedMinKmh, speed_max_kmh: speedMaxKmh })
       setStatus((prev) => ({ ...prev, running: true, paused: false }))
+      setEffectiveSpeed({ kmh: customSpeedKmh ?? MODE_DEFAULT_KMH[moveMode], min: speedMinKmh, max: speedMaxKmh })
       return res
     } catch (err: any) {
       setError(err.message)
       throw err
     }
-  }, [moveMode])
+  }, [moveMode, customSpeedKmh, speedMinKmh, speedMaxKmh])
 
   const joystickStop = useCallback(async () => {
     setError(null)
@@ -982,27 +998,42 @@ export function useSimulation(subscribe?: WsSubscribe, primaryUdid?: string | nu
     }
   }, [moveMode, customSpeedKmh, speedMinKmh, speedMaxKmh])
 
-  // Fetch initial status on mount
-  const initialFetched = useRef(false)
+  // Catch up with the backend every time the event stream (re)connects:
+  // whatever happened while it was down was never announced here.
+  const syncedOnce = useRef(false)
   useEffect(() => {
-    if (initialFetched.current) return
-    initialFetched.current = true
+    if (!connected) return
+    let stale = false
     api.getStatus().then((res) => {
-      if (res.position) {
-        setCurrentPosition({ lat: res.position.lat, lng: res.position.lng })
+      if (stale) return
+      const first = !syncedOnce.current
+      syncedOnce.current = true
+      const state: string = res.state ?? 'idle'
+      const running = !['idle', 'disconnected', 'teleporting'].includes(state)
+      if (res.current_position) {
+        setCurrentPosition({ lat: res.current_position.lat, lng: res.current_position.lng })
       }
-      if (res.mode) _setMode(res.mode)
-      if (res.running != null || res.paused != null) {
-        setStatus({
-          running: !!res.running,
-          paused: !!res.paused,
-          speed: res.speed ?? 0,
-        })
+      setStatus((prev) => ({
+        ...prev, running, paused: !!res.is_paused, state,
+        speed: res.speed_mps ?? 0,
+        distance_remaining: res.distance_remaining,
+        distance_traveled: res.distance_traveled,
+      }))
+      if (running) {
+        setProgress(res.progress ?? 0)
+        setEta(res.eta_seconds ?? null)
+        const runningMode = STATE_MODE[state]
+        if (first && runningMode) _setMode(runningMode)
+      } else if (!first) {
+        setRoutePath([])
+        setDestination(null)
+        setEta(null)
+        setPauseEndAt(null)
+        setRandomWalkCenter(null)
       }
-    }).catch(() => {
-      // backend may not be running yet
-    })
-  }, [])
+    }).catch(() => { /* the next connect tries again */ })
+    return () => { stale = true }
+  }, [connected])
 
   // ── Group-mode fan-out helpers ──────────────────────────────────────
   // Each takes an explicit list of udids so the caller (App.tsx) decides
@@ -1096,13 +1127,18 @@ export function useSimulation(subscribe?: WsSubscribe, primaryUdid?: string | nu
     // the map immediately reflects the wipe without waiting for events.
     setRuntimes((prev) => {
       const next: RuntimesMap = { ...prev }
-      for (const u of udids) {
+      for (const { udid: u } of outcome.ok) {
         if (next[u]) {
           next[u] = { ...next[u], currentPos: null, destination: null, routePath: [], progress: 0, eta: 0, distanceRemaining: 0, distanceTraveled: 0, waypointIndex: null, state: 'idle' }
         }
       }
       return next
     })
+    // The shared view shows the primary device: keep it when that one is
+    // still at the simulated location.
+    const primary = primaryUdidRef.current
+    if (!outcome.ok.some((o) => !primary || o.udid === primary)) return outcome
+    setStatus({ running: false, paused: false, speed: 0 })
     setCurrentPosition(null)
     setDestination(null)
     setProgress(0)
@@ -1118,8 +1154,13 @@ export function useSimulation(subscribe?: WsSubscribe, primaryUdid?: string | nu
     fanout(udids, 'goldditto', (u) => api.goldDittoCycle(lat, lng, u)), [fanout])
   const joystickStartAll = useCallback(async (udids: string[]) => {
     await preSyncStart(udids)
-    return fanout(udids, 'joystick-start', (u) => api.joystickStart(moveMode, u))
-  }, [fanout, preSyncStart, moveMode])
+    const seed = groupSeed(udids)
+    const outcome = await fanout(udids, 'joystick-start', (u) => api.joystickStart(moveMode, { speed_kmh: customSpeedKmh, speed_min_kmh: speedMinKmh, speed_max_kmh: speedMaxKmh, seed }, u))
+    if (outcome.ok.length > 0) {
+      setEffectiveSpeed({ kmh: customSpeedKmh ?? MODE_DEFAULT_KMH[moveMode], min: speedMinKmh, max: speedMaxKmh })
+    }
+    return outcome
+  }, [fanout, preSyncStart, moveMode, customSpeedKmh, speedMinKmh, speedMaxKmh])
   const joystickStopAll = useCallback((udids: string[]) =>
     fanout(udids, 'joystick-stop', (u) => api.joystickStop(u)), [fanout])
 
